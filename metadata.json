@@ -1,0 +1,8 @@
+{
+  "name": "Northwick Bowling Club Score Tracker",
+  "description": "Flask score recorder and match results tracker for Northwick Bowling Club.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
