@@ -1989,11 +1989,65 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 </html>
 """
 
+def start_preview_bridge(from_port=3000, to_port=5000):
+    """
+    Lightweight background proxy so AI Studio's port 3000 iframe preview
+    bridges seamlessly to Flask running natively on port 5000.
+    """
+    import socket
+    import threading
+
+    def handle_client(client_socket):
+        try:
+            target_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            target_socket.connect(('127.0.0.1', to_port))
+        except Exception:
+            client_socket.close()
+            return
+
+        def forward(source, destination):
+            try:
+                while True:
+                    data = source.recv(4096)
+                    if not data:
+                        break
+                    destination.sendall(data)
+            except Exception:
+                pass
+            finally:
+                try:
+                    source.close()
+                except Exception:
+                    pass
+                try:
+                    destination.close()
+                except Exception:
+                    pass
+
+        threading.Thread(target=forward, args=(client_socket, target_socket), daemon=True).start()
+        threading.Thread(target=forward, args=(target_socket, client_socket), daemon=True).start()
+
+    def bridge_server():
+        try:
+            server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            server.bind(('0.0.0.0', from_port))
+            server.listen(10)
+            while True:
+                client_sock, _ = server.accept()
+                threading.Thread(target=handle_client, args=(client_sock,), daemon=True).start()
+        except Exception:
+            pass
+
+    threading.Thread(target=bridge_server, daemon=True).start()
+
+
 if __name__ == '__main__':
     init_db()
-    import argparse
-    parser = argparse.ArgumentParser(description="Northwick Bowling Club Score Tracker")
-    parser.add_argument('--port', type=int, default=int(os.environ.get('PORT', 3000)))
-    parser.add_argument('--host', type=str, default='0.0.0.0')
-    args, _ = parser.parse_known_args()
-    app.run(host=args.host, port=args.port, debug=True)
+    # Run the application on port 5000 as configured
+    port = int(os.environ.get('APP_PORT', 5000))
+
+    # Start preview bridge so AI Studio's internal Nginx proxy on port 3000 connects to Flask on port 5000
+    start_preview_bridge(from_port=3000, to_port=port)
+
+    app.run(host='0.0.0.0', port=port, debug=True)
