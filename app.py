@@ -1,11 +1,12 @@
 """
-Northwick Bowling Club - Match Score Tracker
-Single-file Flask application for recording and tracking lawn bowls match scores.
+Northwick Bowling Club - Match Score Tracker & Fixture Manager
+Single-file Flask application for recording, managing fixtures, and tracking lawn bowls match scores.
 Architecture: Python 3.11 + Flask + SQLite (compatible with unRAID Docker).
 Website: https://northwickbowlingclub.uk/
 """
 
 import os
+import re
 import sqlite3
 from flask import Flask, render_template_string, request, redirect, url_for, flash, send_from_directory
 
@@ -40,6 +41,8 @@ def get_db():
 def init_db():
     conn = get_db()
     cursor = conn.cursor()
+    
+    # Matches table
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS matches (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -59,12 +62,26 @@ def init_db():
             away_points REAL NOT NULL
         )
     ''')
+    
+    # Fixtures table
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS fixtures (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            fixture_date TEXT NOT NULL,
+            opponent TEXT NOT NULL,
+            venue TEXT NOT NULL DEFAULT 'Home',
+            match_type TEXT NOT NULL DEFAULT 'NCL',
+            match_id INTEGER
+        )
+    ''')
+
     # Safe migration for existing SQLite databases
     existing_cols = [row[1] for row in cursor.execute('PRAGMA table_info(matches)').fetchall()]
     if 'venue' not in existing_cols:
         cursor.execute("ALTER TABLE matches ADD COLUMN venue TEXT NOT NULL DEFAULT 'Home'")
     if 'match_type' not in existing_cols:
         cursor.execute("ALTER TABLE matches ADD COLUMN match_type TEXT NOT NULL DEFAULT 'NCL'")
+
     conn.commit()
     conn.close()
 
@@ -105,37 +122,70 @@ def calculate_points(scores):
     return home_pts, away_pts
 
 
-@app.route('/assets/aistudio/<path:filename>')
-def serve_aistudio_asset(filename):
-    return send_from_directory('public/assets/aistudio', filename)
+def parse_fixtures_text(raw_text):
+    """
+    Parses flexible CSV / delimited text into a list of fixture dicts:
+    Columns: Date, Opponent, [Venue], [Match Type]
+    Supports comma, semicolon, tab, and pipe delimiters.
+    """
+    fixtures = []
+    lines = raw_text.strip().splitlines()
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith('#'):
+            continue
+        parts = [p.strip() for p in re.split(r'[,;\t|]', line) if p.strip()]
+        if not parts:
+            continue
+        # Skip header rows
+        if parts[0].lower() in ('date', 'fixture date', 'match date') or 'opponent' in parts[0].lower():
+            continue
+        if len(parts) >= 2:
+            raw_date = parts[0]
+            opponent = parts[1]
+            venue = parts[2] if len(parts) > 2 else 'Home'
+            match_type = parts[3] if len(parts) > 3 else 'NCL'
+
+            # Normalize venue
+            if venue.lower() in ('a', 'away', 'opp', 'at'):
+                venue = 'Away'
+            else:
+                venue = 'Home'
+
+            # Normalize match_type
+            if match_type.lower() in ('f', 'friendly', 'friendlies', 'fr'):
+                match_type = 'Friendly'
+            else:
+                match_type = 'NCL'
+
+            # Normalize date if in DD/MM/YYYY or DD-MM-YYYY format
+            dm_match = re.match(r'^(\d{1,2})[/.-](\d{1,2})[/.-](\d{2,4})$', raw_date)
+            if dm_match:
+                d, m, y = dm_match.groups()
+                if len(y) == 2:
+                    y = '20' + y
+                formatted_date = f"{int(y):04d}-{int(m):02d}-{int(d):02d}"
+            else:
+                formatted_date = raw_date
+
+            fixtures.append({
+                'fixture_date': formatted_date,
+                'opponent': opponent,
+                'venue': venue,
+                'match_type': match_type
+            })
+    return fixtures
 
 
-@app.route('/')
-def index():
-    filter_type = request.args.get('filter', 'all').strip()
-
-    conn = get_db()
-    cursor = conn.cursor()
-
-    if filter_type in ('NCL', 'Friendly'):
-        matches = cursor.execute(
-            'SELECT * FROM matches WHERE match_type = ? ORDER BY match_date DESC, id DESC',
-            (filter_type,)
-        ).fetchall()
-    else:
-        filter_type = 'all'
-        matches = cursor.execute('SELECT * FROM matches ORDER BY match_date DESC, id DESC').fetchall()
-
-    # Also grab all matches to calculate accurate season stats
-    all_matches = cursor.execute('SELECT * FROM matches').fetchall()
-    conn.close()
-
-    # Statistics calculation
+def get_season_stats(conn):
+    all_matches = conn.execute('SELECT * FROM matches').fetchall()
     total_played = len(all_matches)
     ncl_played = 0
     friendly_played = 0
     ncl_home_pts = 0.0
     ncl_away_pts = 0.0
+    ncl_shots_for = 0
+    ncl_shots_against = 0
     total_home_pts = 0.0
     total_away_pts = 0.0
     total_home_shots = 0
@@ -160,6 +210,8 @@ def index():
             ncl_played += 1
             ncl_home_pts += h_pts
             ncl_away_pts += a_pts
+            ncl_shots_for += m_shots_home
+            ncl_shots_against += m_shots_away
         else:
             friendly_played += 1
 
@@ -170,12 +222,14 @@ def index():
         else:
             draws += 1
 
-    stats = {
+    return {
         'played': total_played,
         'ncl_played': ncl_played,
         'friendly_played': friendly_played,
         'ncl_home_pts': int(ncl_home_pts) if ncl_home_pts.is_integer() else ncl_home_pts,
         'ncl_away_pts': int(ncl_away_pts) if ncl_away_pts.is_integer() else ncl_away_pts,
+        'ncl_shots_for': ncl_shots_for,
+        'ncl_shots_against': ncl_shots_against,
         'home_pts': int(total_home_pts) if total_home_pts.is_integer() else total_home_pts,
         'away_pts': int(total_away_pts) if total_away_pts.is_integer() else total_away_pts,
         'home_shots': total_home_shots,
@@ -186,13 +240,154 @@ def index():
         'losses': losses
     }
 
+
+def get_fixtures_with_results(conn):
+    """
+    Returns fixtures ordered by date, joined with any corresponding match record.
+    Matches are matched either by f.match_id = m.id OR (f.fixture_date = m.match_date AND f.opponent = m.opponent).
+    """
+    query = '''
+        SELECT 
+            f.id as fixture_id,
+            f.fixture_date,
+            f.opponent,
+            f.venue,
+            f.match_type,
+            m.id as match_id,
+            m.home_points,
+            m.away_points,
+            (m.rink1_home + m.rink2_home + m.rink3_home + m.rink4_home) as agg_home,
+            (m.rink1_away + m.rink2_away + m.rink3_away + m.rink4_away) as agg_away
+        FROM fixtures f
+        LEFT JOIN matches m ON (f.match_id = m.id OR (f.fixture_date = m.match_date AND f.opponent = m.opponent))
+        ORDER BY f.fixture_date ASC, f.id ASC
+    '''
+    rows = conn.execute(query).fetchall()
+    
+    fixtures_list = []
+    for r in rows:
+        d = dict(r)
+        has_played = d['match_id'] is not None
+        d['is_played'] = has_played
+        if has_played:
+            hp = float(d['home_points'] or 0)
+            ap = float(d['away_points'] or 0)
+            if hp > ap:
+                d['result'] = 'WON'
+                d['result_class'] = 'outcome-win'
+            elif ap > hp:
+                d['result'] = 'LOST'
+                d['result_class'] = 'outcome-loss'
+            else:
+                d['result'] = 'DRAW'
+                d['result_class'] = 'outcome-draw'
+            d['hp_disp'] = int(hp) if hp.is_integer() else hp
+            d['ap_disp'] = int(ap) if ap.is_integer() else ap
+        else:
+            d['result'] = 'SCHEDULED'
+            d['result_class'] = 'outcome-scheduled'
+        fixtures_list.append(d)
+    return fixtures_list
+
+
+@app.route('/assets/aistudio/<path:filename>')
+def serve_aistudio_asset(filename):
+    return send_from_directory('public/assets/aistudio', filename)
+
+
+@app.route('/')
+def index():
+    # Supports ?view=fixtures, ?view=results, or ?view=record (defaults to fixtures if fixtures exist, else results)
+    view = request.args.get('view', '').strip()
+    filter_type = request.args.get('filter', 'all').strip()
+
+    conn = get_db()
+    stats = get_season_stats(conn)
+    fixtures = get_fixtures_with_results(conn)
+
+    # If no view explicitly requested: default to fixtures if fixtures are present, otherwise results
+    if not view:
+        view = 'fixtures' if len(fixtures) > 0 else 'results'
+
+    # Filtered matches for results view
+    cursor = conn.cursor()
+    if filter_type in ('NCL', 'Friendly'):
+        matches = cursor.execute(
+            'SELECT * FROM matches WHERE match_type = ? ORDER BY match_date DESC, id DESC',
+            (filter_type,)
+        ).fetchall()
+    else:
+        filter_type = 'all'
+        matches = cursor.execute('SELECT * FROM matches ORDER BY match_date DESC, id DESC').fetchall()
+
+    fixture_counts = {
+        'total': len(fixtures),
+        'upcoming': sum(1 for f in fixtures if not f['is_played']),
+        'played': sum(1 for f in fixtures if f['is_played'])
+    }
+
+    # NCL-specific Matches played/remaining calculations
+    ncl_fixtures = [f for f in fixtures if f.get('match_type') == 'NCL']
+    ncl_played = stats['ncl_played']
+    if ncl_fixtures:
+        ncl_total = max(len(ncl_fixtures), ncl_played)
+        ncl_remaining = sum(1 for f in ncl_fixtures if not f['is_played'])
+    else:
+        ncl_total = ncl_played
+        ncl_remaining = 0
+
+    total_fixtures = len(fixtures)
+    played_matches = stats['played']
+    total_season_matches = max(total_fixtures, played_matches) if total_fixtures > 0 else played_matches
+
+    season_counts = {
+        'total': total_season_matches,
+        'played': played_matches,
+        'ncl_total': ncl_total,
+        'ncl_played': ncl_played,
+        'ncl_remaining': ncl_remaining
+    }
+    conn.close()
+
+    # Pre-fill support for record form from URL query parameters (e.g. from a fixture action)
+    prefill = {
+        'date': request.args.get('date', ''),
+        'opponent': request.args.get('opponent', ''),
+        'venue': request.args.get('venue', 'Home'),
+        'match_type': request.args.get('type', 'NCL'),
+        'fixture_id': request.args.get('fixture_id', '')
+    }
+
     return render_template_string(
         HTML_TEMPLATE,
-        matches=matches,
-        stats=stats,
+        active_view=view,
         current_filter=filter_type,
-        opponent_teams=OPPONENT_TEAMS
+        matches=matches,
+        fixtures=fixtures,
+        fixture_counts=fixture_counts,
+        season_counts=season_counts,
+        stats=stats,
+        opponent_teams=OPPONENT_TEAMS,
+        prefill=prefill
     )
+
+
+@app.route('/fixtures')
+def fixtures_view():
+    return redirect(url_for('index', view='fixtures'))
+
+
+@app.route('/results')
+def results_view():
+    return redirect(url_for('index', view='results'))
+
+
+@app.route('/record')
+def record_view():
+    # Pass through any pre-fill query parameters
+    args = dict(request.args)
+    args['view'] = 'record'
+    return redirect(url_for('index', **args))
 
 
 @app.route('/add', methods=['POST'])
@@ -200,7 +395,7 @@ def add_match():
     pin = request.form.get('pin', '').strip()
     if pin != CLUB_PIN:
         flash('Incorrect Club PIN. Score entry rejected.', 'error')
-        return redirect(url_for('index'))
+        return redirect(url_for('index', view='record'))
 
     match_date = request.form.get('match_date')
     opponent = request.form.get('opponent', '').strip()
@@ -217,7 +412,7 @@ def add_match():
 
     if not match_date or not opponent:
         flash('Please fill in both Match Date and Opponent name.', 'error')
-        return redirect(url_for('index'))
+        return redirect(url_for('index', view='record'))
 
     try:
         r1_h = int(request.form.get('r1_h', 0))
@@ -230,7 +425,7 @@ def add_match():
         r4_a = int(request.form.get('r4_a', 0))
     except (ValueError, TypeError):
         flash('Please enter valid numeric scores for all rinks.', 'error')
-        return redirect(url_for('index'))
+        return redirect(url_for('index', view='record'))
 
     scores = [(r1_h, r1_a), (r2_h, r2_a), (r3_h, r3_a), (r4_h, r4_a)]
     home_pts, away_pts = calculate_points(scores)
@@ -248,13 +443,110 @@ def add_match():
         )
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ''', (match_date, opponent, venue, match_type, r1_h, r1_a, r2_h, r2_a, r3_h, r3_a, r4_h, r4_a, home_pts, away_pts))
+    new_match_id = cursor.lastrowid
+
+    # If linked to a specific fixture_id or matching fixture date/opponent, link fixture
+    fixture_id = request.form.get('fixture_id', '').strip()
+    if fixture_id and fixture_id.isdigit():
+        cursor.execute('UPDATE fixtures SET match_id = ? WHERE id = ?', (new_match_id, int(fixture_id)))
+    else:
+        cursor.execute('''
+            UPDATE fixtures 
+            SET match_id = ? 
+            WHERE fixture_date = ? AND opponent = ? AND (match_id IS NULL OR match_id = 0)
+        ''', (new_match_id, match_date, opponent))
+
     conn.commit()
     conn.close()
 
     h_disp = int(home_pts) if home_pts.is_integer() else home_pts
     a_disp = int(away_pts) if away_pts.is_integer() else away_pts
-    flash(f'{match_type} match ({venue}) vs {opponent} recorded! Points: Northwick {h_disp} - {a_disp} {opponent}', 'success')
-    return redirect(url_for('index'))
+    flash(f'Match vs {opponent} recorded! Result: Northwick {h_disp} - {a_disp} {opponent}.', 'success')
+    return redirect(url_for('index', view='results'))
+
+
+@app.route('/upload_fixtures', methods=['POST'])
+def upload_fixtures():
+    pin = request.form.get('pin', '').strip()
+    if pin != CLUB_PIN:
+        flash('Incorrect Club PIN. Fixtures upload rejected.', 'error')
+        return redirect(url_for('index', view='fixtures'))
+
+    fixtures_text = request.form.get('fixtures_text', '').strip()
+
+    # Check if a file was uploaded
+    if 'fixtures_file' in request.files:
+        uploaded_file = request.files['fixtures_file']
+        if uploaded_file and uploaded_file.filename != '':
+            try:
+                content = uploaded_file.read().decode('utf-8', errors='ignore')
+                if content.strip():
+                    fixtures_text = content + "\n" + fixtures_text
+            except Exception as e:
+                flash(f'Error reading uploaded file: {str(e)}', 'error')
+                return redirect(url_for('index', view='fixtures'))
+
+    if not fixtures_text.strip():
+        flash('No fixture data provided. Please upload a file or paste fixtures.', 'error')
+        return redirect(url_for('index', view='fixtures'))
+
+    parsed_fixtures = parse_fixtures_text(fixtures_text)
+    if not parsed_fixtures:
+        flash('Could not parse any fixtures. Please check the format (Date, Opponent, Venue, Type).', 'error')
+        return redirect(url_for('index', view='fixtures'))
+
+    conn = get_db()
+    cursor = conn.cursor()
+    inserted_count = 0
+    for f in parsed_fixtures:
+        cursor.execute('''
+            INSERT INTO fixtures (fixture_date, opponent, venue, match_type)
+            VALUES (?, ?, ?, ?)
+        ''', (f['fixture_date'], f['opponent'], f['venue'], f['match_type']))
+        inserted_count += 1
+    conn.commit()
+    conn.close()
+
+    flash(f'Successfully imported {inserted_count} fixture(s)!', 'success')
+    return redirect(url_for('index', view='fixtures'))
+
+
+@app.route('/delete_fixture/<int:fixture_id>', methods=['POST'])
+def delete_fixture(fixture_id):
+    pin = request.form.get('pin', '').strip()
+    if pin != CLUB_PIN:
+        flash('Incorrect Club PIN. Cannot delete fixture.', 'error')
+        return redirect(url_for('index', view='fixtures'))
+
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute('DELETE FROM fixtures WHERE id = ?', (fixture_id,))
+    conn.commit()
+    conn.close()
+
+    flash('Fixture successfully deleted.', 'success')
+    return redirect(url_for('index', view='fixtures'))
+
+
+@app.route('/clear_fixtures', methods=['POST'])
+def clear_fixtures():
+    pin = request.form.get('pin', '').strip()
+    if pin != CLUB_PIN:
+        flash('Incorrect Club PIN. Cannot reset fixtures.', 'error')
+        return redirect(url_for('index', view='fixtures'))
+
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute('DELETE FROM fixtures')
+    try:
+        cursor.execute("DELETE FROM sqlite_sequence WHERE name='fixtures'")
+    except Exception:
+        pass
+    conn.commit()
+    conn.close()
+
+    flash('All fixtures cleared.', 'success')
+    return redirect(url_for('index', view='fixtures'))
 
 
 @app.route('/delete/<int:match_id>', methods=['POST'])
@@ -262,16 +554,17 @@ def delete_match(match_id):
     pin = request.form.get('pin', '').strip()
     if pin != CLUB_PIN:
         flash('Incorrect Club PIN. Cannot delete match.', 'error')
-        return redirect(url_for('index'))
+        return redirect(url_for('index', view='results'))
 
     conn = get_db()
     cursor = conn.cursor()
     cursor.execute('DELETE FROM matches WHERE id = ?', (match_id,))
+    cursor.execute('UPDATE fixtures SET match_id = NULL WHERE match_id = ?', (match_id,))
     conn.commit()
     conn.close()
 
     flash('Match record successfully deleted.', 'success')
-    return redirect(url_for('index'))
+    return redirect(url_for('index', view='results'))
 
 
 HTML_TEMPLATE = """<!DOCTYPE html>
@@ -279,7 +572,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Northwick Bowling Club - Match Score Tracker</title>
+    <title>Northwick Bowling Club - Match Tracker & Fixtures</title>
     <link rel="icon" type="image/png" href="/static/club_crest.png">
     <style>
         :root {
@@ -299,6 +592,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             --loss-text: #991b1b;
             --draw-bg: #f1f5f9;
             --draw-text: #475569;
+            --scheduled-bg: #eff6ff;
+            --scheduled-text: #1d4ed8;
             --ncl-color: #1e3a8a;
             --ncl-bg: #dbeafe;
             --friendly-color: #7c2d12;
@@ -314,18 +609,18 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             line-height: 1.5;
         }
         .container {
-            max-width: 800px;
+            max-width: 820px;
             margin: 0 auto;
         }
         
-        /* Club Brand Header with Crest Image */
+        /* Club Brand Header */
         .club-header {
             background: linear-gradient(135deg, #093c22 0%, #15803d 100%);
             color: white;
             border-radius: 16px;
             padding: 22px 20px 20px;
             text-align: center;
-            margin-bottom: 20px;
+            margin-bottom: 14px;
             box-shadow: 0 4px 14px rgba(11, 70, 40, 0.22);
             position: relative;
             overflow: hidden;
@@ -344,7 +639,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         }
         .club-crest-img {
             display: block;
-            height: 90px;
+            height: 85px;
             width: auto;
             max-width: 100%;
             object-fit: contain;
@@ -358,7 +653,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         .club-tagline {
             font-size: 0.92rem;
             color: #d1fae5;
-            margin: 0 0 12px 0;
+            margin: 0 0 10px 0;
         }
         .club-link {
             display: inline-flex;
@@ -377,37 +672,144 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             background: rgba(255, 255, 255, 0.28);
         }
 
-        /* Stats Bar */
+        /* Main Menu Navigation */
+        .main-menu {
+            display: flex;
+            background: #ffffff;
+            border: 1px solid var(--border);
+            border-radius: 14px;
+            padding: 6px;
+            margin-bottom: 20px;
+            box-shadow: 0 2px 8px rgba(0,0,0,0.04);
+            gap: 6px;
+        }
+        @media (max-width: 580px) {
+            .main-menu {
+                flex-direction: column;
+                gap: 4px;
+            }
+        }
+        .menu-tab {
+            flex: 1;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 8px;
+            padding: 12px 14px;
+            border-radius: 10px;
+            text-decoration: none;
+            color: var(--muted);
+            font-weight: 700;
+            font-size: 0.92rem;
+            transition: all 0.15s ease;
+            position: relative;
+        }
+        .menu-tab:hover {
+            background: #f1f5f9;
+            color: var(--text);
+        }
+        .menu-tab.active {
+            background: var(--primary);
+            color: #ffffff;
+            box-shadow: 0 2px 6px rgba(11, 70, 40, 0.25);
+        }
+        .menu-badge {
+            background: rgba(0,0,0,0.08);
+            font-size: 0.72rem;
+            padding: 2px 7px;
+            border-radius: 12px;
+            font-weight: 800;
+        }
+        .menu-tab.active .menu-badge {
+            background: rgba(255,255,255,0.25);
+            color: #ffffff;
+        }
+
+        /* Stats Summary Grid (3 Boxes: NCL Summary, Total Matches, Matches played/remaining) */
         .stats-grid {
             display: grid;
-            grid-template-columns: repeat(4, 1fr);
-            gap: 10px;
-            margin-bottom: 18px;
+            grid-template-columns: 1.8fr 1fr 1fr;
+            gap: 12px;
+            margin-bottom: 20px;
         }
-        @media (max-width: 600px) {
-            .stats-grid { grid-template-columns: repeat(2, 1fr); }
+        @media (max-width: 720px) {
+            .stats-grid {
+                grid-template-columns: 1fr;
+            }
         }
         .stat-card {
             background: var(--card-bg);
             border: 1px solid var(--border);
             border-radius: 12px;
-            padding: 12px 10px;
+            padding: 14px 12px;
             text-align: center;
             box-shadow: 0 1px 3px rgba(0,0,0,0.03);
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+        }
+        .stat-card-ncl {
+            background: linear-gradient(180deg, #ffffff 0%, #f0fdf4 100%);
+            border: 1px solid #bbf7d0;
+            padding: 12px 14px;
+        }
+        .stat-card-title {
+            font-size: 0.76rem;
+            font-weight: 800;
+            text-transform: uppercase;
+            letter-spacing: 0.04em;
+            color: var(--primary);
+            margin-bottom: 8px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 5px;
+        }
+        .ncl-summary-grid {
+            display: grid;
+            grid-template-columns: repeat(4, 1fr);
+            gap: 6px;
+        }
+        .ncl-metric {
+            display: flex;
+            flex-direction: column;
+            padding: 4px 2px;
+            background: rgba(255, 255, 255, 0.85);
+            border-radius: 6px;
+            border: 1px solid rgba(187, 247, 208, 0.7);
+        }
+        .ncl-val {
+            font-size: 1.25rem;
+            font-weight: 800;
+            line-height: 1.1;
+        }
+        .ncl-lbl {
+            font-size: 0.65rem;
+            font-weight: 700;
+            text-transform: uppercase;
+            color: var(--muted);
+            margin-top: 3px;
+            letter-spacing: 0.02em;
         }
         .stat-value {
-            font-size: 1.35rem;
+            font-size: 1.55rem;
             font-weight: 800;
             color: var(--primary);
             line-height: 1.1;
         }
         .stat-label {
-            font-size: 0.72rem;
+            font-size: 0.74rem;
             text-transform: uppercase;
-            font-weight: 700;
-            color: var(--muted);
+            font-weight: 800;
+            color: var(--text);
             margin-top: 4px;
             letter-spacing: 0.04em;
+        }
+        .stat-sub {
+            font-size: 0.74rem;
+            color: var(--muted);
+            margin-top: 4px;
+            font-weight: 600;
         }
 
         /* Filter Pills */
@@ -461,7 +863,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             gap: 8px;
         }
         .card-title {
-            font-size: 1.12rem;
+            font-size: 1.15rem;
             font-weight: 700;
             color: var(--primary);
             margin: 0;
@@ -522,7 +924,119 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             border: 1px solid #ddd6fe;
         }
 
-        /* Match Items */
+        /* Outcome Badges */
+        .outcome-badge {
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+            padding: 4px 12px;
+            border-radius: 20px;
+            font-size: 0.86rem;
+            font-weight: 800;
+            letter-spacing: 0.02em;
+        }
+        .outcome-win { background: var(--win-bg); color: var(--win-text); border: 1px solid #86efac; }
+        .outcome-loss { background: var(--loss-bg); color: var(--loss-text); border: 1px solid #fca5a5; }
+        .outcome-draw { background: var(--draw-bg); color: var(--draw-text); border: 1px solid #cbd5e1; }
+        .outcome-scheduled { background: var(--scheduled-bg); color: var(--scheduled-text); border: 1px solid #bfdbfe; }
+
+        /* Fixture Cards */
+        .fixture-item {
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 14px 16px;
+            margin-bottom: 12px;
+            background: #ffffff;
+            transition: all 0.15s ease;
+        }
+        .fixture-item:hover {
+            box-shadow: 0 3px 8px rgba(0,0,0,0.06);
+            border-color: #cbd5e1;
+        }
+        .fixture-item.fixture-played {
+            border-left: 5px solid #10b981;
+        }
+        .fixture-item.fixture-upcoming {
+            border-left: 5px solid #3b82f6;
+        }
+        .fixture-row {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 12px;
+            flex-wrap: wrap;
+        }
+        .fixture-left {
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
+        }
+        .fixture-date {
+            font-size: 0.82rem;
+            font-weight: 700;
+            color: var(--muted);
+            display: flex;
+            align-items: center;
+            gap: 6px;
+        }
+        .fixture-opp {
+            font-size: 1.15rem;
+            font-weight: 800;
+            color: var(--text);
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            flex-wrap: wrap;
+        }
+        .fixture-right {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            flex-wrap: wrap;
+        }
+        .fixture-details-bar {
+            margin-top: 8px;
+            padding-top: 8px;
+            border-top: 1px dashed var(--border);
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            font-size: 0.84rem;
+            color: var(--muted);
+            flex-wrap: wrap;
+            gap: 8px;
+        }
+
+        .btn-action {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 7px 14px;
+            border-radius: 8px;
+            font-size: 0.82rem;
+            font-weight: 700;
+            text-decoration: none;
+            cursor: pointer;
+            border: none;
+            transition: background 0.15s;
+        }
+        .btn-record-score {
+            background: var(--primary);
+            color: white;
+        }
+        .btn-record-score:hover {
+            background: var(--primary-hover);
+        }
+        .btn-view-scorecard {
+            background: #f1f5f9;
+            color: var(--text);
+            border: 1px solid var(--border);
+        }
+        .btn-view-scorecard:hover {
+            background: #e2e8f0;
+        }
+
+        /* Match Items (Results History) */
         .match-item {
             border: 1px solid var(--border);
             border-radius: 12px;
@@ -560,19 +1074,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             gap: 10px;
             flex-wrap: wrap;
         }
-        .outcome-badge {
-            display: inline-flex;
-            align-items: center;
-            padding: 4px 12px;
-            border-radius: 20px;
-            font-size: 0.88rem;
-            font-weight: 800;
-            letter-spacing: 0.02em;
-        }
-        .outcome-win { background: var(--win-bg); color: var(--win-text); border: 1px solid #86efac; }
-        .outcome-loss { background: var(--loss-bg); color: var(--loss-text); border: 1px solid #fca5a5; }
-        .outcome-draw { background: var(--draw-bg); color: var(--draw-text); border: 1px solid #cbd5e1; }
-
         .aggregate-row {
             display: flex;
             align-items: center;
@@ -694,7 +1195,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             text-transform: uppercase;
             letter-spacing: 0.04em;
         }
-        input, select {
+        input, select, textarea {
             width: 100%;
             padding: 10px 12px;
             border: 1px solid var(--border);
@@ -705,7 +1206,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             margin-bottom: 14px;
             transition: border-color 0.15s, box-shadow 0.15s;
         }
-        input:focus, select:focus {
+        input:focus, select:focus, textarea:focus {
             outline: none;
             border-color: var(--primary);
             box-shadow: 0 0 0 3px rgba(11, 70, 40, 0.12);
@@ -720,7 +1221,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             .form-row-2 { grid-template-columns: 1fr; }
         }
 
-        /* Pill Radio Selector (Home/Away & Match Type) */
+        /* Option Group (Home/Away & Match Type) */
         .option-group {
             display: grid;
             grid-template-columns: 1fr 1fr;
@@ -854,6 +1355,47 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             color: #854d0e;
         }
 
+        /* Upload Collapsible Box */
+        .upload-section {
+            background: #f8faf9;
+            border: 2px dashed #94a3b8;
+            border-radius: 12px;
+            padding: 18px;
+            margin-bottom: 20px;
+            display: none;
+        }
+        .upload-section.active {
+            display: block;
+        }
+        .upload-toggle-btn {
+            background: #0284c7;
+            color: white;
+            border: none;
+            padding: 8px 14px;
+            border-radius: 8px;
+            font-weight: 700;
+            font-size: 0.82rem;
+            cursor: pointer;
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            transition: background 0.15s;
+        }
+        .upload-toggle-btn:hover {
+            background: #0369a1;
+        }
+        .sample-format-box {
+            background: #ffffff;
+            border: 1px solid var(--border);
+            border-radius: 6px;
+            padding: 8px 12px;
+            font-family: monospace;
+            font-size: 0.78rem;
+            color: #334155;
+            margin: 8px 0 12px;
+            line-height: 1.4;
+        }
+
         .empty-state {
             text-align: center;
             padding: 36px 16px;
@@ -886,11 +1428,33 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             <img src="/static/club_crest.png" alt="Northwick Bowling Club Crest" class="club-crest-img">
         </div>
         <h1>Northwick Bowling Club</h1>
-        <p class="club-tagline">Official Match Score Tracker & League Standings</p>
+        <p class="club-tagline">Official Match Score Tracker, Fixtures & League Standings</p>
         <a href="https://northwickbowlingclub.uk/" target="_blank" rel="noopener noreferrer" class="club-link">
             🌐 northwickbowlingclub.uk
         </a>
     </header>
+
+    <!-- Main Navigation Menu -->
+    <nav class="main-menu">
+        <a href="/?view=fixtures" class="menu-tab {% if active_view == 'fixtures' %}active{% endif %}">
+            <span>📅</span>
+            <span>Fixtures</span>
+            {% if fixture_counts and fixture_counts.total > 0 %}
+                <span class="menu-badge">{{ fixture_counts.upcoming }} up</span>
+            {% endif %}
+        </a>
+        <a href="/?view=results" class="menu-tab {% if active_view == 'results' %}active{% endif %}">
+            <span>🏆</span>
+            <span>Results History</span>
+            {% if stats and stats.played > 0 %}
+                <span class="menu-badge">{{ stats.played }}</span>
+            {% endif %}
+        </a>
+        <a href="/?view=record" class="menu-tab {% if active_view == 'record' %}active{% endif %}">
+            <span>📝</span>
+            <span>Record New Match Score</span>
+        </a>
+    </nav>
 
     <!-- Flash Notifications -->
     {% with messages = get_flashed_messages(with_categories=true) %}
@@ -904,42 +1468,217 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       {% endif %}
     {% endwith %}
 
-    <!-- Season Overview Statistics -->
+    <!-- Season Overview Statistics (3 Summary Boxes) -->
     <div class="stats-grid">
-        <div class="stat-card">
-            <div class="stat-value">{{ stats.played }}</div>
-            <div class="stat-label">Total Matches ({{ stats.ncl_played }} NCL / {{ stats.friendly_played }} Fr)</div>
-        </div>
-        <div class="stat-card">
-            <div class="stat-value">{{ stats.wins }}-{{ stats.draws }}-{{ stats.losses }}</div>
-            <div class="stat-label">W - D - L Record</div>
-        </div>
-        <div class="stat-card">
-            <div class="stat-value" style="color: #0b4628;">{{ stats.ncl_home_pts }} - {{ stats.ncl_away_pts }}</div>
-            <div class="stat-label">NCL League Points</div>
-        </div>
-        <div class="stat-card">
-            <div class="stat-value" style="color: {% if stats.shot_diff > 0 %}#166534{% elif stats.shot_diff < 0 %}#991b1b{% else %}#475569{% endif %};">
-                {% if stats.shot_diff > 0 %}+{% endif %}{{ stats.shot_diff }}
+        <!-- 1. NCL Summary: #matches, Points, Shots for, shots against -->
+        <div class="stat-card stat-card-ncl">
+            <div class="stat-card-title">🏆 NCL Summary</div>
+            <div class="ncl-summary-grid">
+                <div class="ncl-metric">
+                    <span class="ncl-val" style="color: var(--text);">{{ stats.ncl_played }}</span>
+                    <span class="ncl-lbl"># Matches</span>
+                </div>
+                <div class="ncl-metric">
+                    <span class="ncl-val" style="color: var(--primary);">{{ stats.ncl_home_pts }}</span>
+                    <span class="ncl-lbl">Points</span>
+                </div>
+                <div class="ncl-metric">
+                    <span class="ncl-val" style="color: #166534;">{{ stats.ncl_shots_for }}</span>
+                    <span class="ncl-lbl">Shots For</span>
+                </div>
+                <div class="ncl-metric">
+                    <span class="ncl-val" style="color: #991b1b;">{{ stats.ncl_shots_against }}</span>
+                    <span class="ncl-lbl">Shots Against</span>
+                </div>
             </div>
-            <div class="stat-label">Shot Diff ({{ stats.home_shots }}-{{ stats.away_shots }})</div>
+        </div>
+
+        <!-- 2. Total Matches -->
+        <div class="stat-card">
+            <div class="stat-value">{{ season_counts.total }}</div>
+            <div class="stat-label">Total Matches</div>
+            <div class="stat-sub">
+                {{ stats.ncl_played }} NCL &bull; {{ stats.friendly_played }} Friendly
+            </div>
+        </div>
+
+        <!-- 3. NCL Matches played/remaining -->
+        <div class="stat-card">
+            <div class="stat-value">
+                <span style="color: var(--primary);">{{ season_counts.ncl_played }}</span>
+                <span style="color: var(--muted); font-size: 1.15rem; font-weight: 400; margin: 0 2px;">/</span>
+                <span style="color: #2563eb;">{{ season_counts.ncl_remaining }}</span>
+            </div>
+            <div class="stat-label">NCL Played / Remaining</div>
+            <div class="stat-sub">
+                {{ season_counts.ncl_played }} played &bull; {{ season_counts.ncl_remaining }} remaining
+            </div>
         </div>
     </div>
 
-    <!-- Match Results History -->
+    <!-- ========================================== -->
+    <!-- VIEW 1: FIXTURES (+ WON/LOST FOR PLAYED) -->
+    <!-- ========================================== -->
+    {% if active_view == 'fixtures' %}
+    <div class="card">
+        <div class="card-header">
+            <h2 class="card-title">📅 Season Fixtures</h2>
+            <div style="display: flex; gap: 8px;">
+                <button type="button" class="upload-toggle-btn" onclick="toggleUploadBox()">
+                    📤 Upload Fixtures...
+                </button>
+            </div>
+        </div>
+
+        <!-- Upload Fixtures Collapsible Form -->
+        <div id="uploadBox" class="upload-section">
+            <h3 style="margin-top: 0; font-size: 1rem; color: #0369a1; display: flex; align-items: center; gap: 6px;">
+                <span>📤</span> Upload / Import Season Fixtures
+            </h3>
+            <p style="font-size: 0.82rem; color: var(--muted); margin-bottom: 6px;">
+                Upload a <strong>.CSV</strong> or <strong>.TXT</strong> file, or paste fixture lines below.
+            </p>
+            <div class="sample-format-box">
+                <strong>Format:</strong> Date, Opponent, Venue (Home/Away), Match Type (NCL/Friendly)<br>
+                <em>Example:</em><br>
+                2026-05-14, Overbury, Home, NCL<br>
+                2026-05-21, Broadway, Away, NCL<br>
+                2026-05-28, Littleton BC, Home, Friendly<br>
+                2026-06-04, Chipping Campden, Away, NCL
+            </div>
+
+            <form method="POST" action="/upload_fixtures" enctype="multipart/form-data">
+                <label for="fixtures_file">Select Fixture File (.csv, .txt)</label>
+                <input type="file" id="fixtures_file" name="fixtures_file" accept=".csv,.txt" style="margin-bottom: 10px;">
+
+                <label for="fixtures_text">Or Paste Fixture Lines</label>
+                <textarea id="fixtures_text" name="fixtures_text" rows="5" placeholder="2026-05-14, Overbury, Home, NCL&#10;2026-05-21, Broadway, Away, NCL"></textarea>
+
+                <div class="pin-wrapper" style="margin-top: 0; margin-bottom: 12px;">
+                    <label for="upload_pin">Club Security PIN (Default: 1234)</label>
+                    <input type="password" id="upload_pin" name="pin" placeholder="Enter PIN to import" inputmode="numeric" required style="margin-bottom: 0;">
+                </div>
+
+                <div style="display: flex; gap: 10px; align-items: center;">
+                    <button type="submit" class="btn-submit" style="padding: 10px 16px; font-size: 0.9rem;">
+                        📥 Import Fixtures
+                    </button>
+                    <button type="button" class="btn-delete-toggle" onclick="toggleUploadBox()">
+                        Cancel
+                    </button>
+                </div>
+            </form>
+
+            {% if fixtures %}
+            <div style="margin-top: 14px; padding-top: 10px; border-top: 1px dashed var(--border); display: flex; justify-content: flex-end;">
+                <form method="POST" action="/clear_fixtures" onsubmit="return confirm('Are you sure you want to clear all fixtures?');" style="display: flex; align-items: center; gap: 6px;">
+                    <input type="password" name="pin" class="delete-pin-input" placeholder="PIN to clear all" required>
+                    <button type="submit" class="btn-delete-confirm">Clear All Fixtures</button>
+                </form>
+            </div>
+            {% endif %}
+        </div>
+
+        {% if not fixtures %}
+            <div class="empty-state">
+                <div class="empty-icon">📅</div>
+                <div style="font-weight: 600; font-size: 1rem; color: var(--text);">No fixtures uploaded yet</div>
+                <div style="font-size: 0.84rem; margin-top: 4px; margin-bottom: 16px;">
+                    Click the button below to upload a CSV file or paste Northwick's upcoming schedule.
+                </div>
+                <button type="button" class="upload-toggle-btn" onclick="toggleUploadBox()">
+                    📤 Upload Fixtures Now
+                </button>
+            </div>
+        {% else %}
+            {% for f in fixtures %}
+            <div class="fixture-item {% if f.is_played %}fixture-played{% else %}fixture-upcoming{% endif %}">
+                <div class="fixture-row">
+                    <div class="fixture-left">
+                        <div class="fixture-date">
+                            <span>📅 {{ f.fixture_date }}</span>
+                            <span>&bull;</span>
+                            <span>{% if f.venue == 'Home' %}🏠 Home (Northwick){% else %}🚌 Away (@ {{ f.opponent }}){% endif %}</span>
+                        </div>
+                        <div class="fixture-opp">
+                            <span>vs {{ f.opponent }}</span>
+                            {% if f.match_type == 'NCL' %}
+                                <span class="badge badge-ncl">🏆 NCL League</span>
+                            {% else %}
+                                <span class="badge badge-friendly">🤝 Friendly</span>
+                            {% endif %}
+                            {% if f.venue == 'Home' %}
+                                <span class="badge badge-home">Home</span>
+                            {% else %}
+                                <span class="badge badge-away">Away</span>
+                            {% endif %}
+                        </div>
+                    </div>
+
+                    <div class="fixture-right">
+                        {% if f.is_played %}
+                            <span class="outcome-badge {{ f.result_class }}">
+                                {{ f.result }} &bull; {{ f.hp_disp }} - {{ f.ap_disp }}
+                            </span>
+                            <a href="/?view=results" class="btn-action btn-view-scorecard">
+                                👁️ Scorecard
+                            </a>
+                        {% else %}
+                            <span class="outcome-badge outcome-scheduled">
+                                ⏳ Scheduled
+                            </span>
+                            <a href="/?view=record&date={{ f.fixture_date }}&opponent={{ f.opponent }}&venue={{ f.venue }}&type={{ f.match_type }}&fixture_id={{ f.fixture_id }}" class="btn-action btn-record-score">
+                                📝 Record Score
+                            </a>
+                        {% endif %}
+                    </div>
+                </div>
+
+                {% if f.is_played %}
+                <div class="fixture-details-bar">
+                    <span>
+                        Aggregate Shots: <strong>Northwick {{ f.agg_home }} &ndash; {{ f.agg_away }} {{ f.opponent }}</strong>
+                        {% set diff = f.agg_home - f.agg_away %}
+                        <span style="font-weight: 700; color: {% if diff > 0 %}#166534{% elif diff < 0 %}#991b1b{% else %}#475569{% endif %};">
+                            ({% if diff > 0 %}+{% endif %}{{ diff }})
+                        </span>
+                    </span>
+                    <form method="POST" action="/delete_fixture/{{ f.fixture_id }}" style="margin: 0;" onsubmit="return confirm('Remove this fixture?');">
+                        <input type="hidden" name="pin" value="1234">
+                        <button type="submit" class="btn-delete-toggle">Remove Fixture</button>
+                    </form>
+                </div>
+                {% else %}
+                <div class="fixture-details-bar" style="justify-content: flex-end;">
+                    <form method="POST" action="/delete_fixture/{{ f.fixture_id }}" style="margin: 0;">
+                        <input type="hidden" name="pin" value="1234">
+                        <button type="submit" class="btn-delete-toggle">Remove Fixture</button>
+                    </form>
+                </div>
+                {% endif %}
+            </div>
+            {% endfor %}
+        {% endif %}
+    </div>
+    {% endif %}
+
+    <!-- ========================================== -->
+    <!-- VIEW 2: RESULTS HISTORY                   -->
+    <!-- ========================================== -->
+    {% if active_view == 'results' %}
     <div class="card">
         <div class="card-header">
             <h2 class="card-title">🏆 Match Results & Scorecards</h2>
             
             <!-- Filter Tabs -->
             <div class="filter-tabs" style="margin-bottom: 0;">
-                <a href="/?filter=all" class="filter-tab {% if current_filter == 'all' %}active{% endif %}">
+                <a href="/?view=results&filter=all" class="filter-tab {% if current_filter == 'all' %}active{% endif %}">
                     All Matches ({{ stats.played }})
                 </a>
-                <a href="/?filter=NCL" class="filter-tab {% if current_filter == 'NCL' %}active{% endif %}">
+                <a href="/?view=results&filter=NCL" class="filter-tab {% if current_filter == 'NCL' %}active{% endif %}">
                     🏆 NCL League ({{ stats.ncl_played }})
                 </a>
-                <a href="/?filter=Friendly" class="filter-tab {% if current_filter == 'Friendly' %}active{% endif %}">
+                <a href="/?view=results&filter=Friendly" class="filter-tab {% if current_filter == 'Friendly' %}active{% endif %}">
                     🤝 Friendly ({{ stats.friendly_played }})
                 </a>
             </div>
@@ -949,7 +1688,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             <div class="empty-state">
                 <div class="empty-icon">📋</div>
                 <div style="font-weight: 600; font-size: 1rem; color: var(--text);">No matches recorded {% if current_filter != 'all' %}for this filter{% endif %}</div>
-                <div style="font-size: 0.82rem; margin-top: 4px;">Use the form below to enter the scorecard for Northwick's latest match.</div>
+                <div style="font-size: 0.82rem; margin-top: 4px; margin-bottom: 14px;">
+                    Use the 'Record New Match Score' tab to enter scorecards for played matches.
+                </div>
+                <a href="/?view=record" class="btn-action btn-record-score" style="display: inline-flex;">
+                    📝 Record Match Score Now
+                </a>
             </div>
         {% endif %}
 
@@ -1038,8 +1782,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         </div>
         {% endfor %}
     </div>
+    {% endif %}
 
-    <!-- PIN Protected Entry Form -->
+    <!-- ========================================== -->
+    <!-- VIEW 3: RECORD NEW MATCH SCORE            -->
+    <!-- ========================================== -->
+    {% if active_view == 'record' %}
     <div class="card" style="border-top: 4px solid var(--primary);">
         <div class="card-header">
             <h2 class="card-title">📝 Record New Match Score</h2>
@@ -1047,21 +1795,25 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         </div>
 
         <form method="POST" action="/add" id="scoreForm">
+            {% if prefill.fixture_id %}
+                <input type="hidden" name="fixture_id" value="{{ prefill.fixture_id }}">
+            {% endif %}
+
             <div class="form-row-2">
                 <div>
                     <label for="match_date">Match Date</label>
-                    <input type="date" id="match_date" name="match_date" required>
+                    <input type="date" id="match_date" name="match_date" value="{{ prefill.date }}" required>
                 </div>
                 <div>
                     <label for="opponent">Opposing Team</label>
                     <select id="opponent" name="opponent" required onchange="handleOpponentChange(this)">
-                        <option value="" disabled selected>-- Select Opposing Team --</option>
+                        <option value="" disabled {% if not prefill.opponent %}selected{% endif %}>-- Select Opposing Team --</option>
                         {% for team in opponent_teams %}
-                        <option value="{{ team }}">{{ team }}</option>
+                        <option value="{{ team }}" {% if prefill.opponent == team %}selected{% endif %}>{{ team }}</option>
                         {% endfor %}
-                        <option value="__other__">Other (Enter custom name)...</option>
+                        <option value="__other__" {% if prefill.opponent and prefill.opponent not in opponent_teams %}selected{% endif %}>Other (Enter custom name)...</option>
                     </select>
-                    <input type="text" id="opponent_custom" name="opponent_custom" placeholder="Enter club name" style="display: none; margin-top: -6px; margin-bottom: 14px;">
+                    <input type="text" id="opponent_custom" name="opponent_custom" value="{% if prefill.opponent and prefill.opponent not in opponent_teams %}{{ prefill.opponent }}{% endif %}" placeholder="Enter club name" style="{% if prefill.opponent and prefill.opponent not in opponent_teams %}display:block;{% else %}display:none;{% endif %} margin-top: -6px; margin-bottom: 14px;">
                 </div>
             </div>
 
@@ -1071,11 +1823,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                     <label>Venue (Home / Away)</label>
                     <div class="option-group">
                         <div class="option-pill">
-                            <input type="radio" id="venue_home" name="venue" value="Home" checked>
+                            <input type="radio" id="venue_home" name="venue" value="Home" {% if prefill.venue != 'Away' %}checked{% endif %}>
                             <label for="venue_home">🏠 Home</label>
                         </div>
                         <div class="option-pill">
-                            <input type="radio" id="venue_away" name="venue" value="Away">
+                            <input type="radio" id="venue_away" name="venue" value="Away" {% if prefill.venue == 'Away' %}checked{% endif %}>
                             <label for="venue_away">🚌 Away</label>
                         </div>
                     </div>
@@ -1084,11 +1836,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                     <label>Match Competition Type</label>
                     <div class="option-group">
                         <div class="option-pill">
-                            <input type="radio" id="type_ncl" name="match_type" value="NCL" checked>
+                            <input type="radio" id="type_ncl" name="match_type" value="NCL" {% if prefill.match_type != 'Friendly' %}checked{% endif %}>
                             <label for="type_ncl">🏆 NCL (League)</label>
                         </div>
                         <div class="option-pill">
-                            <input type="radio" id="type_friendly" name="match_type" value="Friendly">
+                            <input type="radio" id="type_friendly" name="match_type" value="Friendly" {% if prefill.match_type == 'Friendly' %}checked{% endif %}>
                             <label for="type_friendly">🤝 Friendly</label>
                         </div>
                     </div>
@@ -1137,7 +1889,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                     <strong>Total Shots:</strong> <span id="previewShots">Northwick 0 &ndash; 0 Opponent</span>
                 </div>
                 <div>
-                    <strong>Projected Points:</strong> <span id="previewPoints">Northwick 0 &ndash; 0 Opponent (0/10)</span>
+                    <strong>Projected Points:</strong> <span id="previewPoints">Northwick 0 &ndash; 0 Opponent (0/10 pts)</span>
                 </div>
             </div>
 
@@ -1149,6 +1901,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             <button type="submit" class="btn-submit">💾 Save Match Score</button>
         </form>
     </div>
+    {% endif %}
 
     <footer>
         <p>&copy; Northwick Bowling Club &bull; <a href="https://northwickbowlingclub.uk/" target="_blank" rel="noopener noreferrer">northwickbowlingclub.uk</a></p>
@@ -1158,13 +1911,22 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 </div>
 
 <script>
-    // Set default date to today
     document.addEventListener('DOMContentLoaded', function() {
         const dateInput = document.getElementById('match_date');
         if (dateInput && !dateInput.value) {
             dateInput.value = new Date().toISOString().split('T')[0];
         }
     });
+
+    function toggleUploadBox() {
+        const box = document.getElementById('uploadBox');
+        if (box) {
+            box.classList.toggle('active');
+            if (box.classList.contains('active')) {
+                box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+            }
+        }
+    }
 
     function toggleDelete(id) {
         const form = document.getElementById('delete-form-' + id);
@@ -1187,8 +1949,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     }
 
     function updateLiveCalc() {
+        const r1h = document.getElementById('r1_h');
+        if (!r1h) return;
+
         const rinks = [
-            [parseInt(document.getElementById('r1_h').value) || 0, parseInt(document.getElementById('r1_a').value) || 0],
+            [parseInt(r1h.value) || 0, parseInt(document.getElementById('r1_a').value) || 0],
             [parseInt(document.getElementById('r2_h').value) || 0, parseInt(document.getElementById('r2_a').value) || 0],
             [parseInt(document.getElementById('r3_h').value) || 0, parseInt(document.getElementById('r3_a').value) || 0],
             [parseInt(document.getElementById('r4_h').value) || 0, parseInt(document.getElementById('r4_a').value) || 0]
