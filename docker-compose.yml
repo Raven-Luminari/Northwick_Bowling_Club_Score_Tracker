@@ -1,6 +1,9 @@
 services:
   northwick-bowls:
-    build: .
+    # Pull pre-built image from GitHub Container Registry (replace with your lowercase GitHub username/repo)
+    image: ghcr.io/${GITHUB_USER:-your-github-username}/${GITHUB_REPO:-northwick-bowls}:latest
+    # Uncomment below instead of `image:` if building locally from source:
+    # build: .
     container_name: northwick-bowls
     restart: unless-stopped
     ports:
