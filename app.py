@@ -1,21 +1,123 @@
 """
-Northwick Bowling Club - Match Score Tracker & Fixture Manager
-Single-file Flask application for recording, managing fixtures, and tracking lawn bowls match scores.
-Architecture: Python 3.11 + Flask + SQLite (compatible with unRAID Docker).
+Northwick Bowling Club (Blockley, Gloucestershire)
+Match Score Tracker & 2027 Season Fixtures Calendar
+Single-file Python 3.11 Flask application using SQLite and server-rendered HTML templates.
+Designed for unRAID Docker deployment with persistent volume storage.
 Website: https://northwickbowlingclub.uk/
 """
 
+import calendar as py_calendar
+import hashlib
+import hmac
 import os
 import re
+import secrets
 import sqlite3
-from flask import Flask, render_template_string, request, redirect, url_for, flash, send_from_directory
+import sys
+from datetime import date, datetime, timedelta
+from urllib.parse import quote_plus, urlparse
+
+_LOCAL_PYDEPS = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.pydeps')
+if os.path.isdir(_LOCAL_PYDEPS) and _LOCAL_PYDEPS not in sys.path:
+    sys.path.append(_LOCAL_PYDEPS)
+
+from flask import (
+    Flask,
+    Response,
+    flash,
+    jsonify,
+    redirect,
+    render_template_string,
+    request,
+    send_from_directory,
+    session,
+    url_for,
+)
+from flask.sessions import SecureCookieSessionInterface
+
+
+class DynamicCookieSessionInterface(SecureCookieSessionInterface):
+    """
+    Ensures session cookies work both inside HTTPS iframe previews
+    (HttpOnly; Secure; SameSite=None; Partitioned) and over local HTTP on an unRAID LAN
+    (HttpOnly; SameSite=Lax).
+    """
+
+    def save_session(self, app_instance, sess, response):
+        super().save_session(app_instance, sess, response)
+        is_https = (
+            request.is_secure
+            or request.headers.get('X-Forwarded-Proto', '').split(',')[0].strip().lower() == 'https'
+        )
+        cookie_name = self.get_cookie_name(app_instance)
+        cookies = response.headers.getlist('Set-Cookie')
+        if cookies:
+            new_cookies = []
+            for cookie in cookies:
+                if cookie.startswith(f"{cookie_name}="):
+                    cleaned = re.sub(r';\s*SameSite=[^;]*', '', cookie, flags=re.IGNORECASE)
+                    cleaned = re.sub(r';\s*Secure\b', '', cleaned, flags=re.IGNORECASE)
+                    cleaned = re.sub(r';\s*Partitioned\b', '', cleaned, flags=re.IGNORECASE)
+                    if 'httponly' not in cleaned.lower():
+                        cleaned += '; HttpOnly'
+                    if is_https:
+                        cleaned += '; Secure; SameSite=None; Partitioned'
+                    else:
+                        cleaned += '; SameSite=Lax'
+                    new_cookies.append(cleaned)
+                else:
+                    new_cookies.append(cookie)
+            response.headers.setlist('Set-Cookie', new_cookies)
+
 
 app = Flask(__name__, static_folder='static')
-app.secret_key = os.environ.get("SECRET_KEY", "northwick-bowling-club-secret-key-1904")
+app.session_interface = DynamicCookieSessionInterface()
+app.secret_key = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
+app.config['SESSION_COOKIE_HTTPONLY'] = True
+app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(hours=12)
 
 # unRAID Docker persistent database path
-DB_PATH = os.environ.get("DB_PATH", "/data/ncl_bowls.db")
-CLUB_PIN = os.environ.get("CLUB_PIN", "1234")  # Club PIN for adding and managing scores
+# Supports DB_PATH directly or DATA_DIR (defaulting to /data/ncl_bowls.db to preserve existing unRAID mounts)
+_DATA_DIR = os.environ.get("DATA_DIR", "/data")
+DB_PATH = os.environ.get("DB_PATH", os.path.join(_DATA_DIR, "ncl_bowls.db"))
+
+# 2027 Season Calendar range: Thursday, 29 April 2027 through Friday, 27 August 2027
+SEASON_2027_START = date(2027, 4, 29)
+HOME_GROUND_ADDRESS = "Northwick Bowling Club, Blockley, Moreton-in-Marsh, GL56 9BB"
+SEASON_2027_END = date(2027, 8, 27)
+TARGET_WEEKDAYS = {6, 1, 3}  # Sunday (6), Tuesday (1), Thursday (3)
+DAY_NAMES = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
+DAY_FULL_NAMES = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']
+MONTH_NAMES = {
+    4: 'April 2027',
+    5: 'May 2027',
+    6: 'June 2027',
+    7: 'July 2027',
+    8: 'August 2027',
+}
+
+SLOT_STATES = [
+    'Available',
+    'Pending Request',
+    'Confirmed',
+    'Blocked / Club Event',
+]
+
+VENUE_PREFERENCES = [
+    'Either',
+    'Home preferred',
+    'Away preferred',
+]
+
+COMMON_FORMATS = [
+    '4 Rinks - Friendly',
+    '4 Rinks - NCL League',
+    '3 Rinks - Triples Friendly',
+    '4 Rinks - Mixed Friendly',
+    '3 Rinks - Mixed Triples',
+    '2 Rinks - Triples',
+    '6 Rinks - County / Gala',
+]
 
 # Opposing teams in alphabetical order
 OPPONENT_TEAMS = [
@@ -25,7 +127,7 @@ OPPONENT_TEAMS = [
     "Little Compton",
     "Moreton-in-Marsh",
     "Overbury",
-    "Stratford-upon-Avon"
+    "Stratford-upon-Avon",
 ]
 
 
@@ -33,16 +135,186 @@ def get_db():
     db_dir = os.path.dirname(DB_PATH)
     if db_dir:
         os.makedirs(db_dir, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=15)
     conn.row_factory = sqlite3.Row
+    conn.execute('PRAGMA busy_timeout = 15000')
     return conn
+
+
+def hash_passcode(passcode: str) -> str:
+    salt = secrets.token_bytes(16)
+    dk = hashlib.scrypt(passcode.encode('utf-8'), salt=salt, n=16384, r=8, p=1, dklen=32)
+    return f"scrypt${salt.hex()}${dk.hex()}"
+
+
+def verify_passcode_hash(passcode: str, stored_hash: str) -> bool:
+    try:
+        parts = stored_hash.split('$')
+        if len(parts) != 3 or parts[0] != 'scrypt':
+            return False
+        salt = bytes.fromhex(parts[1])
+        expected = bytes.fromhex(parts[2])
+        actual = hashlib.scrypt(passcode.encode('utf-8'), salt=salt, n=16384, r=8, p=1, dklen=32)
+        return hmac.compare_digest(actual, expected)
+    except Exception:
+        return False
+
+
+def get_env_secretary_passcode() -> str:
+    """Returns configured secretary password/PIN from environment variables, if any."""
+    return (
+        os.environ.get("FIXTURES_ADMIN_PASSWORD", "").strip()
+        or os.environ.get("FIXTURES_ADMIN_PIN", "").strip()
+    )
+
+
+def get_env_club_pin() -> str:
+    return os.environ.get("CLUB_PIN", "").strip()
+
+
+def get_saved_secretary_hash(conn) -> str:
+    row = conn.execute(
+        "SELECT value FROM app_settings WHERE key = 'secretary_passcode_hash'"
+    ).fetchone()
+    return row['value'] if row else ''
+
+
+def secretary_auth_status(conn) -> dict:
+    """
+    Determines whether Secretary Mode uses an environment variable, a claimed DB hash,
+    or needs first-run passcode setup.
+    """
+    env_secret = get_env_secretary_passcode()
+    if env_secret:
+        return {'configured': True, 'source': 'env', 'needs_setup': False}
+    saved_hash = get_saved_secretary_hash(conn)
+    if saved_hash:
+        return {'configured': True, 'source': 'db', 'needs_setup': False}
+    return {'configured': False, 'source': 'none', 'needs_setup': True}
+
+
+def verify_secretary_credential(conn, candidate: str) -> bool:
+    candidate = (candidate or '').strip()
+    if not candidate:
+        return False
+    env_secret = get_env_secretary_passcode()
+    if env_secret:
+        return hmac.compare_digest(candidate, env_secret)
+    saved_hash = get_saved_secretary_hash(conn)
+    if saved_hash:
+        return verify_passcode_hash(candidate, saved_hash)
+    return False
+
+
+def verify_club_or_secretary_pin(conn, candidate: str) -> bool:
+    """
+    Authorizes score/fixture mutations via active Secretary session (with CSRF/Origin check),
+    configured CLUB_PIN, or configured/claimed Secretary passcode.
+    """
+    if is_secretary():
+        return verify_csrf_and_origin()
+    candidate = (candidate or '').strip()
+    if not candidate:
+        return False
+    env_club_pin = get_env_club_pin()
+    if env_club_pin and hmac.compare_digest(candidate, env_club_pin):
+        return True
+    return verify_secretary_credential(conn, candidate)
+
+
+_INITIALIZED_DB_PATHS = set()
+
+
+@app.before_request
+def ensure_db_initialized():
+    """Ensures schema & 2027 calendar seed exist even when served under WSGI/gunicorn."""
+    if DB_PATH not in _INITIALIZED_DB_PATHS:
+        init_db()
+        _INITIALIZED_DB_PATHS.add(DB_PATH)
+
+
+def is_secretary() -> bool:
+    return bool(session.get('is_secretary', False))
+
+
+def get_csrf_token() -> str:
+    token = session.get('csrf_token')
+    if not token:
+        token = secrets.token_hex(24)
+        session['csrf_token'] = token
+    return token
+
+
+def verify_csrf_and_origin() -> bool:
+    """Verifies CSRF token and Origin/Host consistency on cookie-authenticated POST requests."""
+    form_token = request.form.get('csrf_token', '')
+    session_token = session.get('csrf_token', '')
+    if not session_token or not form_token or not hmac.compare_digest(form_token, session_token):
+        return False
+
+    origin = request.headers.get('Origin', '').strip()
+    if origin:
+        try:
+            origin_host = urlparse(origin).netloc.lower()
+            expected_hosts = set()
+            if request.headers.get('X-Forwarded-Host'):
+                expected_hosts.add(request.headers.get('X-Forwarded-Host').split(',')[0].strip().lower())
+            if request.host:
+                expected_hosts.add(request.host.lower())
+            if origin_host and expected_hosts and origin_host not in expected_hosts:
+                return False
+        except Exception:
+            return False
+    return True
+
+
+@app.after_request
+def apply_security_headers(response):
+    response.headers.setdefault('X-Content-Type-Options', 'nosniff')
+    response.headers.setdefault('Referrer-Policy', 'strict-origin-when-cross-origin')
+    return response
+
+
+def seed_2027_calendar(conn):
+    """
+    Populates all dates from Thu 29 April 2027 to Fri 27 August 2027 using INSERT OR IGNORE
+    so existing slot edits, requests, and confirmed fixtures are never overwritten.
+    """
+    cursor = conn.cursor()
+    current = SEASON_2027_START
+    rows_to_insert = []
+    while current <= SEASON_2027_END:
+        wd = current.weekday()
+        is_target = 1 if wd in TARGET_WEEKDAYS else 0
+        default_state = 'Available' if is_target else 'Blocked / Club Event'
+        default_event = '' if is_target else 'Non-match day'
+        rows_to_insert.append((
+            current.isoformat(),
+            DAY_NAMES[wd],
+            is_target,
+            default_state,
+            'Either',
+            default_event,
+        ))
+        current += timedelta(days=1)
+
+    cursor.executemany('''
+        INSERT OR IGNORE INTO calendar_slots (
+            slot_date, day_of_week, is_target_day, state, venue_preference, event_title
+        )
+        VALUES (?, ?, ?, ?, ?, ?)
+    ''', rows_to_insert)
 
 
 def init_db():
     conn = get_db()
     cursor = conn.cursor()
-    
-    # Matches table
+    try:
+        cursor.execute('PRAGMA journal_mode = WAL')
+    except Exception:
+        pass
+
+    # Existing Matches table (preserved intact)
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS matches (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -62,8 +334,8 @@ def init_db():
             away_points REAL NOT NULL
         )
     ''')
-    
-    # Fixtures table
+
+    # Existing Fixtures table (preserved intact + optional calendar linkage columns)
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS fixtures (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -75,15 +347,305 @@ def init_db():
         )
     ''')
 
-    # Safe migration for existing SQLite databases
-    existing_cols = [row[1] for row in cursor.execute('PRAGMA table_info(matches)').fetchall()]
-    if 'venue' not in existing_cols:
+    # Key-value settings table (e.g. hashed first-run secretary passcode)
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS app_settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        )
+    ''')
+
+    # 2027 Season Calendar slots table
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS calendar_slots (
+            slot_date TEXT PRIMARY KEY,
+            day_of_week TEXT NOT NULL,
+            is_target_day INTEGER NOT NULL DEFAULT 0,
+            state TEXT NOT NULL DEFAULT 'Available',
+            venue_preference TEXT NOT NULL DEFAULT 'Either',
+            opponent TEXT DEFAULT '',
+            venue TEXT DEFAULT '',
+            match_type TEXT DEFAULT 'Friendly',
+            format_rinks TEXT DEFAULT '',
+            start_time TEXT DEFAULT '',
+            event_title TEXT DEFAULT '',
+            public_notes TEXT DEFAULT '',
+            internal_notes TEXT DEFAULT '',
+            active_request_id INTEGER,
+            fixture_id INTEGER,
+            match_id INTEGER,
+            updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
+
+    # Visiting club fixture requests table
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS fixture_requests (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            slot_date TEXT NOT NULL,
+            visiting_club TEXT NOT NULL,
+            contact_name TEXT NOT NULL,
+            contact_email TEXT NOT NULL,
+            contact_phone TEXT DEFAULT '',
+            preferred_venue TEXT NOT NULL DEFAULT 'Flexible',
+            format_rinks TEXT NOT NULL DEFAULT '',
+            proposed_time TEXT NOT NULL DEFAULT '',
+            notes TEXT DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'Pending',
+            secretary_note TEXT DEFAULT '',
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            resolved_at TEXT
+        )
+    ''')
+
+    # Club Fixture Secretaries directory table
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS club_secretaries (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            club_name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+            contact_name TEXT NOT NULL DEFAULT '',
+            contact_email TEXT NOT NULL DEFAULT '',
+            contact_phone TEXT NOT NULL DEFAULT '',
+            notes TEXT NOT NULL DEFAULT '',
+            updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
+
+    # Historical / past-season results table (kept separate from current-season Score Tracker stats)
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS historical_results (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            match_date TEXT NOT NULL,
+            opponent TEXT NOT NULL,
+            venue TEXT NOT NULL DEFAULT 'Home',
+            match_type TEXT NOT NULL DEFAULT 'NCL',
+            northwick_shots INTEGER,
+            opponent_shots INTEGER,
+            northwick_points REAL,
+            opponent_points REAL,
+            outcome TEXT NOT NULL DEFAULT '',
+            notes TEXT DEFAULT '',
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
+
+    # Seed known league clubs into club_secretaries non-destructively
+    for team in OPPONENT_TEAMS:
+        cursor.execute(
+            'INSERT OR IGNORE INTO club_secretaries (club_name) VALUES (?)',
+            (team,)
+        )
+
+    # Safe additive migrations for existing SQLite databases
+    match_cols = [row[1] for row in cursor.execute('PRAGMA table_info(matches)').fetchall()]
+    if 'venue' not in match_cols:
         cursor.execute("ALTER TABLE matches ADD COLUMN venue TEXT NOT NULL DEFAULT 'Home'")
-    if 'match_type' not in existing_cols:
+    if 'match_type' not in match_cols:
         cursor.execute("ALTER TABLE matches ADD COLUMN match_type TEXT NOT NULL DEFAULT 'NCL'")
+
+    fixture_cols = [row[1] for row in cursor.execute('PRAGMA table_info(fixtures)').fetchall()]
+    if 'start_time' not in fixture_cols:
+        cursor.execute("ALTER TABLE fixtures ADD COLUMN start_time TEXT DEFAULT ''")
+    if 'format_rinks' not in fixture_cols:
+        cursor.execute("ALTER TABLE fixtures ADD COLUMN format_rinks TEXT DEFAULT ''")
+    if 'calendar_date' not in fixture_cols:
+        cursor.execute("ALTER TABLE fixtures ADD COLUMN calendar_date TEXT DEFAULT ''")
+    if 'venue_address' not in fixture_cols:
+        cursor.execute("ALTER TABLE fixtures ADD COLUMN venue_address TEXT DEFAULT ''")
+
+    slot_cols = [row[1] for row in cursor.execute('PRAGMA table_info(calendar_slots)').fetchall()]
+    if 'venue_address' not in slot_cols:
+        cursor.execute("ALTER TABLE calendar_slots ADD COLUMN venue_address TEXT DEFAULT ''")
+
+    req_cols = [row[1] for row in cursor.execute('PRAGMA table_info(fixture_requests)').fetchall()]
+    if 'venue_address' not in req_cols:
+        cursor.execute("ALTER TABLE fixture_requests ADD COLUMN venue_address TEXT DEFAULT ''")
+
+    sec_cols = [row[1] for row in cursor.execute('PRAGMA table_info(club_secretaries)').fetchall()]
+    if 'address' not in sec_cols:
+        cursor.execute("ALTER TABLE club_secretaries ADD COLUMN address TEXT NOT NULL DEFAULT ''")
+
+    seed_2027_calendar(conn)
 
     conn.commit()
     conn.close()
+
+
+def normalize_club_key(name: str) -> str:
+    """Normalizes club names so e.g. 'Broadway' and 'Broadway BC' match reliably."""
+    cleaned = re.sub(r'\s+', ' ', (name or '').strip().lower())
+    cleaned = re.sub(r'\s+(bowling\s+club|b\.?c\.?)$', '', cleaned).strip()
+    return cleaned
+
+
+def build_google_maps_url(address: str) -> str:
+    """Builds a standard, API-key-free Google Maps search URL for a club/venue address."""
+    cleaned = (address or '').strip()
+    if not cleaned:
+        return ''
+    return f"https://www.google.com/maps/search/?api=1&query={quote_plus(cleaned)}"
+
+
+def get_club_addresses_map(conn) -> dict:
+    """Returns a lookup of normalized club keys -> saved club ground address (public venue info only)."""
+    rows = conn.execute("SELECT club_name, address FROM club_secretaries WHERE TRIM(COALESCE(address, '')) != ''").fetchall()
+    addr_map = {}
+    for r in rows:
+        addr = (r['address'] or '').strip()
+        if not addr:
+            continue
+        lower = r['club_name'].strip().lower()
+        norm = normalize_club_key(r['club_name'])
+        addr_map[lower] = addr
+        if norm:
+            addr_map[norm] = addr
+    return addr_map
+
+
+def resolve_away_address(explicit_address: str, club_name: str, addr_map: dict) -> str:
+    """Uses the fixture's explicit address if present, otherwise falls back to the club's saved ground address."""
+    clean = (explicit_address or '').strip()
+    if clean:
+        return clean
+    if not club_name or not addr_map:
+        return ''
+    lower = club_name.strip().lower()
+    norm = normalize_club_key(club_name)
+    return addr_map.get(lower) or (addr_map.get(norm) if norm else '') or ''
+
+
+def get_club_addresses_list(conn) -> list:
+    """Returns sorted list of known teams with public ground address & Maps URL (no personal secretary PII)."""
+    sec_rows = conn.execute('SELECT club_name, address FROM club_secretaries').fetchall()
+    fix_rows = conn.execute("SELECT DISTINCT opponent FROM fixtures WHERE TRIM(COALESCE(opponent, '')) != ''").fetchall()
+    clubs = {}
+    for name in OPPONENT_TEAMS:
+        clean = (name or '').strip()
+        if clean:
+            clubs[clean.lower()] = {'club_name': clean, 'address': ''}
+    for r in fix_rows:
+        clean = (r['opponent'] or '').strip()
+        if clean and clean.lower() not in clubs:
+            clubs[clean.lower()] = {'club_name': clean, 'address': ''}
+    for r in sec_rows:
+        clean = (r['club_name'] or '').strip()
+        if not clean:
+            continue
+        addr = (r['address'] or '').strip()
+        clubs[clean.lower()] = {'club_name': clean, 'address': addr}
+    result = []
+    for item in sorted(clubs.values(), key=lambda x: x['club_name'].lower()):
+        item['maps_url'] = build_google_maps_url(item['address'])
+        result.append(item)
+    return result
+
+
+def upsert_club_address_only(conn, club_name: str, address: str):
+    """Saves or updates a club's ground address without touching any stored secretary contact fields."""
+    club_name = (club_name or '').strip()[:120]
+    if not club_name:
+        return
+    address = (address or '').strip()[:300]
+    cursor = conn.cursor()
+    existing = cursor.execute(
+        'SELECT id FROM club_secretaries WHERE club_name = ? COLLATE NOCASE',
+        (club_name,)
+    ).fetchone()
+    if existing:
+        cursor.execute(
+            'UPDATE club_secretaries SET address = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
+            (address, existing['id'])
+        )
+    else:
+        cursor.execute(
+            'INSERT INTO club_secretaries (club_name, address) VALUES (?, ?)',
+            (club_name, address)
+        )
+
+
+def parse_team_addresses_text(raw_text: str) -> list:
+    """Parses lines of 'Team Name, Full Address' (supports comma, semicolon, tab, or pipe as first separator)."""
+    parsed = []
+    for raw_line in (raw_text or '').strip().splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith('#'):
+            continue
+        parts = re.split(r'[,;\t|]', line, maxsplit=1)
+        if len(parts) < 2:
+            continue
+        club_name = parts[0].strip()[:120]
+        address = parts[1].strip().strip('"').strip("'")[:300]
+        if not club_name or not address:
+            continue
+        if club_name.lower() in ('club', 'club name', 'team', 'team name', 'opponent'):
+            continue
+        parsed.append({'club_name': club_name, 'address': address})
+    return parsed
+
+
+def get_club_secretaries(conn) -> list:
+    rows = conn.execute('''
+        SELECT id, club_name, contact_name, contact_email, contact_phone, address, notes, updated_at
+        FROM club_secretaries
+        ORDER BY club_name COLLATE NOCASE ASC
+    ''').fetchall()
+    result = []
+    for r in rows:
+        d = dict(r)
+        d['address'] = (d.get('address') or '').strip()
+        d['maps_url'] = build_google_maps_url(d['address'])
+        d['has_details'] = bool(d['contact_name'] or d['contact_email'] or d['contact_phone'] or d['address'])
+        result.append(d)
+    return result
+
+
+def get_known_club_names(conn) -> list:
+    """Returns sorted club names only (no personal contact info) for public dropdown suggestions."""
+    rows = conn.execute('SELECT club_name FROM club_secretaries').fetchall()
+    seen = {}
+    for name in list(OPPONENT_TEAMS) + [r['club_name'] for r in rows]:
+        clean = (name or '').strip()
+        if clean and clean.lower() not in seen:
+            seen[clean.lower()] = clean
+    return sorted(seen.values(), key=lambda s: s.lower())
+
+
+def upsert_club_secretary(conn, club_name: str, contact_name: str, contact_email: str, contact_phone: str, notes: str = '', address: str = '', overwrite_blank: bool = False):
+    """Creates or updates a club fixture secretary record safely with parameterized SQL."""
+    club_name = (club_name or '').strip()[:120]
+    if not club_name:
+        return
+    contact_name = (contact_name or '').strip()[:120]
+    contact_email = (contact_email or '').strip()[:160]
+    contact_phone = (contact_phone or '').strip()[:40]
+    address = (address or '').strip()[:300]
+    notes = (notes or '').strip()[:400]
+
+    cursor = conn.cursor()
+    existing = cursor.execute(
+        'SELECT id, contact_name, contact_email, contact_phone, address, notes FROM club_secretaries WHERE club_name = ? COLLATE NOCASE',
+        (club_name,)
+    ).fetchone()
+
+    if existing:
+        if overwrite_blank:
+            new_name, new_email, new_phone, new_address, new_notes = contact_name, contact_email, contact_phone, address, notes
+        else:
+            new_name = contact_name or existing['contact_name']
+            new_email = contact_email or existing['contact_email']
+            new_phone = contact_phone or existing['contact_phone']
+            new_address = address or (existing['address'] or '')
+            new_notes = notes or existing['notes']
+        cursor.execute('''
+            UPDATE club_secretaries
+            SET club_name = ?, contact_name = ?, contact_email = ?, contact_phone = ?, address = ?, notes = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+        ''', (club_name, new_name, new_email, new_phone, new_address, new_notes, existing['id']))
+    else:
+        cursor.execute('''
+            INSERT INTO club_secretaries (club_name, contact_name, contact_email, contact_phone, address, notes)
+            VALUES (?, ?, ?, ?, ?, ?)
+        ''', (club_name, contact_name, contact_email, contact_phone, address, notes))
 
 
 def calculate_points(scores):
@@ -137,7 +699,6 @@ def parse_fixtures_text(raw_text):
         parts = [p.strip() for p in re.split(r'[,;\t|]', line) if p.strip()]
         if not parts:
             continue
-        # Skip header rows
         if parts[0].lower() in ('date', 'fixture date', 'match date') or 'opponent' in parts[0].lower():
             continue
         if len(parts) >= 2:
@@ -146,19 +707,16 @@ def parse_fixtures_text(raw_text):
             venue = parts[2] if len(parts) > 2 else 'Home'
             match_type = parts[3] if len(parts) > 3 else 'NCL'
 
-            # Normalize venue
             if venue.lower() in ('a', 'away', 'opp', 'at'):
                 venue = 'Away'
             else:
                 venue = 'Home'
 
-            # Normalize match_type
             if match_type.lower() in ('f', 'friendly', 'friendlies', 'fr'):
                 match_type = 'Friendly'
             else:
                 match_type = 'NCL'
 
-            # Normalize date if in DD/MM/YYYY or DD-MM-YYYY format
             dm_match = re.match(r'^(\d{1,2})[/.-](\d{1,2})[/.-](\d{2,4})$', raw_date)
             if dm_match:
                 d, m, y = dm_match.groups()
@@ -168,13 +726,408 @@ def parse_fixtures_text(raw_text):
             else:
                 formatted_date = raw_date
 
+            venue_address = ', '.join(parts[4:]).strip()[:300] if len(parts) > 4 else ''
+
             fixtures.append({
                 'fixture_date': formatted_date,
                 'opponent': opponent,
                 'venue': venue,
-                'match_type': match_type
+                'match_type': match_type,
+                'venue_address': venue_address if venue == 'Away' else '',
             })
     return fixtures
+
+
+def normalize_match_date(raw_date: str) -> str:
+    """Normalizes DD/MM/YYYY, DD-MM-YYYY, or YYYY-MM-DD into ISO YYYY-MM-DD when possible."""
+    raw = (raw_date or '').strip()
+    if not raw:
+        return ''
+    if re.match(r'^\d{4}-\d{2}-\d{2}$', raw):
+        return raw
+    dm_match = re.match(r'^(\d{1,2})[/.-](\d{1,2})[/.-](\d{2,4})$', raw)
+    if dm_match:
+        d, m, y = dm_match.groups()
+        if len(y) == 2:
+            y = '20' + y
+        try:
+            dt = date(int(y), int(m), int(d))
+            return dt.isoformat()
+        except ValueError:
+            return raw
+    return raw
+
+
+def _parse_optional_int(val):
+    s = (val or '').strip()
+    if not s:
+        return None
+    try:
+        return int(float(s))
+    except ValueError:
+        return None
+
+
+def _parse_optional_float(val):
+    s = (val or '').strip()
+    if not s:
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def compute_historical_outcome(nw_shots, opp_shots, nw_pts, opp_pts, explicit_outcome=''):
+    exp = (explicit_outcome or '').strip().upper()
+    if exp in ('W', 'WIN', 'WON'):
+        return 'WON'
+    if exp in ('L', 'LOSS', 'LOST'):
+        return 'LOST'
+    if exp in ('D', 'DRAW', 'DRAWN', 'TIE', 'TIED'):
+        return 'DRAW'
+    if nw_pts is not None and opp_pts is not None:
+        if nw_pts > opp_pts:
+            return 'WON'
+        if opp_pts > nw_pts:
+            return 'LOST'
+        return 'DRAW'
+    if nw_shots is not None and opp_shots is not None:
+        if nw_shots > opp_shots:
+            return 'WON'
+        if opp_shots > nw_shots:
+            return 'LOST'
+        return 'DRAW'
+    return ''
+
+
+def parse_historical_results_text(raw_text: str):
+    """
+    Parses flexible CSV / delimited text into historical result dicts.
+    Supported column layouts:
+      - Date, Opponent, Venue, Competition, Northwick Shots, Opponent Shots, [NW Pts], [Opp Pts], [Notes]
+      - Date, Opponent, Venue, Competition, 74-68, [8-2], [Notes]
+      - Date, Opponent, Venue, 74-68, [Notes]
+    Supports comma, semicolon, tab, and pipe delimiters.
+    """
+    results = []
+    for raw_line in (raw_text or '').strip().splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith('#'):
+            continue
+        parts = [p.strip() for p in re.split(r'[,;\t|]', line)]
+        while parts and parts[-1] == '':
+            parts.pop()
+        if len(parts) < 3:
+            continue
+        first_low = parts[0].lower()
+        if first_low in ('date', 'match date', 'fixture date', 'season') or 'opponent' in first_low:
+            continue
+
+        match_date = normalize_match_date(parts[0])
+        opponent = parts[1].strip()[:120]
+        if not match_date or not opponent:
+            continue
+
+        venue_raw = parts[2].strip().lower() if len(parts) > 2 else 'home'
+        venue = 'Away' if venue_raw in ('a', 'away', 'opp', 'at') else 'Home'
+
+        # Check if parts[3] is a competition or directly a score like "74-68"
+        idx = 3
+        match_type = 'NCL'
+        if idx < len(parts):
+            cand = parts[idx].strip().lower()
+            if cand in ('ncl', 'league', 'ncl league', 'l'):
+                match_type = 'NCL'
+                idx += 1
+            elif cand in ('f', 'friendly', 'friendlies', 'fr'):
+                match_type = 'Friendly'
+                idx += 1
+            elif cand in ('c', 'club', 'comp', 'competition'):
+                match_type = 'Club'
+                idx += 1
+
+        nw_shots = None
+        opp_shots = None
+        nw_pts = None
+        opp_pts = None
+        explicit_outcome = ''
+        notes_parts = []
+
+        score_pair_re = re.compile(r'^(\d+(?:\.\d+)?)\s*[-–:]\s*(\d+(?:\.\d+)?)$')
+
+        # Parse shots
+        if idx < len(parts):
+            m_pair = score_pair_re.match(parts[idx])
+            if m_pair:
+                nw_shots = int(float(m_pair.group(1)))
+                opp_shots = int(float(m_pair.group(2)))
+                idx += 1
+            elif _parse_optional_int(parts[idx]) is not None and idx + 1 < len(parts) and _parse_optional_int(parts[idx + 1]) is not None:
+                nw_shots = _parse_optional_int(parts[idx])
+                opp_shots = _parse_optional_int(parts[idx + 1])
+                idx += 2
+
+        # Parse optional points (either "8-2" or two numeric columns)
+        if idx < len(parts):
+            m_pts = score_pair_re.match(parts[idx])
+            if m_pts:
+                nw_pts = float(m_pts.group(1))
+                opp_pts = float(m_pts.group(2))
+                idx += 1
+            elif _parse_optional_float(parts[idx]) is not None and idx + 1 < len(parts) and _parse_optional_float(parts[idx + 1]) is not None:
+                nw_pts = _parse_optional_float(parts[idx])
+                opp_pts = _parse_optional_float(parts[idx + 1])
+                idx += 2
+
+        # Optional explicit outcome token and/or notes
+        while idx < len(parts):
+            tok = parts[idx].strip()
+            if tok:
+                if not explicit_outcome and tok.upper() in ('W', 'WIN', 'WON', 'L', 'LOSS', 'LOST', 'D', 'DRAW', 'DRAWN'):
+                    explicit_outcome = tok
+                else:
+                    notes_parts.append(tok)
+            idx += 1
+
+        outcome = compute_historical_outcome(nw_shots, opp_shots, nw_pts, opp_pts, explicit_outcome)
+        # Require at least shots, points, or explicit outcome so garbage lines are skipped
+        if nw_shots is None and nw_pts is None and not outcome:
+            continue
+
+        results.append({
+            'match_date': match_date,
+            'opponent': opponent,
+            'venue': venue,
+            'match_type': match_type,
+            'northwick_shots': nw_shots,
+            'opponent_shots': opp_shots,
+            'northwick_points': nw_pts,
+            'opponent_points': opp_pts,
+            'outcome': outcome or 'DRAW',
+            'notes': ', '.join(notes_parts)[:300],
+        })
+    return results
+
+
+def _fmt_pts_val(val):
+    if val is None:
+        return ''
+    fval = float(val)
+    return int(fval) if fval.is_integer() else fval
+
+
+def get_historical_results(conn):
+    rows = conn.execute('''
+        SELECT id, match_date, opponent, venue, match_type,
+               northwick_shots, opponent_shots, northwick_points, opponent_points,
+               outcome, notes
+        FROM historical_results
+        ORDER BY match_date DESC, id DESC
+    ''').fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        outcome = d.get('outcome') or compute_historical_outcome(
+            d.get('northwick_shots'), d.get('opponent_shots'),
+            d.get('northwick_points'), d.get('opponent_points')
+        )
+        d['outcome'] = outcome or 'DRAW'
+        if d['outcome'] == 'WON':
+            d['result_class'] = 'outcome-win'
+        elif d['outcome'] == 'LOST':
+            d['result_class'] = 'outcome-loss'
+        else:
+            d['result_class'] = 'outcome-draw'
+        d['nw_pts_disp'] = _fmt_pts_val(d.get('northwick_points'))
+        d['opp_pts_disp'] = _fmt_pts_val(d.get('opponent_points'))
+        if d.get('northwick_shots') is not None and d.get('opponent_shots') is not None:
+            d['shot_diff'] = int(d['northwick_shots']) - int(d['opponent_shots'])
+        else:
+            d['shot_diff'] = None
+        out.append(d)
+    return out
+
+
+def get_head_to_head_history(conn, opponent: str, exclude_match_id=None):
+    """
+    Combines recorded matches (excluding exclude_match_id) and imported historical_results
+    against the given opponent (matched via normalize_club_key).
+    """
+    target_key = normalize_club_key(opponent)
+    combined = []
+    seen_keys = set()
+
+    # 1. Recorded matches from Score Tracker
+    match_rows = conn.execute(
+        'SELECT * FROM matches ORDER BY match_date DESC, id DESC'
+    ).fetchall()
+    for m in match_rows:
+        if exclude_match_id is not None and m['id'] == exclude_match_id:
+            continue
+        if normalize_club_key(m['opponent']) != target_key:
+            continue
+        agg_h = int(m['rink1_home'] + m['rink2_home'] + m['rink3_home'] + m['rink4_home'])
+        agg_a = int(m['rink1_away'] + m['rink2_away'] + m['rink3_away'] + m['rink4_away'])
+        hp = float(m['home_points'])
+        ap = float(m['away_points'])
+        outcome = compute_historical_outcome(agg_h, agg_a, hp, ap)
+        venue = m['venue'] if 'venue' in m.keys() and m['venue'] else 'Home'
+        mtype = m['match_type'] if 'match_type' in m.keys() and m['match_type'] else 'NCL'
+        dedup_key = (m['match_date'], target_key, venue.lower())
+        seen_keys.add(dedup_key)
+        combined.append({
+            'source': 'scorecard',
+            'record_id': m['id'],
+            'match_date': m['match_date'],
+            'opponent': m['opponent'],
+            'venue': venue,
+            'match_type': mtype,
+            'northwick_shots': agg_h,
+            'opponent_shots': agg_a,
+            'shot_diff': agg_h - agg_a,
+            'nw_pts_disp': _fmt_pts_val(hp),
+            'opp_pts_disp': _fmt_pts_val(ap),
+            'has_points': True,
+            'outcome': outcome,
+            'result_class': 'outcome-win' if outcome == 'WON' else ('outcome-loss' if outcome == 'LOST' else 'outcome-draw'),
+            'notes': '',
+        })
+
+    # 2. Imported historical results
+    hist_rows = conn.execute(
+        'SELECT * FROM historical_results ORDER BY match_date DESC, id DESC'
+    ).fetchall()
+    for h in hist_rows:
+        if normalize_club_key(h['opponent']) != target_key:
+            continue
+        venue = h['venue'] or 'Home'
+        dedup_key = (h['match_date'], target_key, venue.lower())
+        if dedup_key in seen_keys:
+            continue
+        nw_s = h['northwick_shots']
+        opp_s = h['opponent_shots']
+        nw_p = h['northwick_points']
+        opp_p = h['opponent_points']
+        outcome = h['outcome'] or compute_historical_outcome(nw_s, opp_s, nw_p, opp_p) or 'DRAW'
+        combined.append({
+            'source': 'historical',
+            'record_id': h['id'],
+            'match_date': h['match_date'],
+            'opponent': h['opponent'],
+            'venue': venue,
+            'match_type': h['match_type'] or 'NCL',
+            'northwick_shots': nw_s,
+            'opponent_shots': opp_s,
+            'shot_diff': (int(nw_s) - int(opp_s)) if (nw_s is not None and opp_s is not None) else None,
+            'nw_pts_disp': _fmt_pts_val(nw_p),
+            'opp_pts_disp': _fmt_pts_val(opp_p),
+            'has_points': (nw_p is not None and opp_p is not None),
+            'outcome': outcome,
+            'result_class': 'outcome-win' if outcome == 'WON' else ('outcome-loss' if outcome == 'LOST' else 'outcome-draw'),
+            'notes': h['notes'] or '',
+        })
+
+    combined.sort(key=lambda r: (r['match_date'] or '', r['record_id']), reverse=True)
+
+    wins = sum(1 for r in combined if r['outcome'] == 'WON')
+    draws = sum(1 for r in combined if r['outcome'] == 'DRAW')
+    losses = sum(1 for r in combined if r['outcome'] == 'LOST')
+    shots_rows = [r for r in combined if r['northwick_shots'] is not None and r['opponent_shots'] is not None]
+    shots_for = sum(int(r['northwick_shots']) for r in shots_rows)
+    shots_against = sum(int(r['opponent_shots']) for r in shots_rows)
+
+    return {
+        'records': combined,
+        'played': len(combined),
+        'wins': wins,
+        'draws': draws,
+        'losses': losses,
+        'has_shots': len(shots_rows) > 0,
+        'shots_for': shots_for,
+        'shots_against': shots_against,
+        'shot_diff': shots_for - shots_against,
+    }
+
+
+def get_fixture_detail(conn, fixture_id: int):
+    """Fetches a single fixture with linked scorecard, calendar metadata, and away Maps info."""
+    row = conn.execute('''
+        SELECT
+            f.id as fixture_id,
+            f.fixture_date,
+            f.opponent,
+            f.venue,
+            f.match_type,
+            f.start_time,
+            f.format_rinks,
+            f.calendar_date,
+            f.venue_address,
+            m.id as match_id,
+            m.rink1_home, m.rink1_away,
+            m.rink2_home, m.rink2_away,
+            m.rink3_home, m.rink3_away,
+            m.rink4_home, m.rink4_away,
+            m.home_points, m.away_points,
+            cs.public_notes as cal_public_notes,
+            cs.start_time as cal_start_time,
+            cs.format_rinks as cal_format_rinks,
+            cs.venue_address as cal_venue_address
+        FROM fixtures f
+        LEFT JOIN matches m ON (f.match_id = m.id OR (f.fixture_date = m.match_date AND f.opponent = m.opponent))
+        LEFT JOIN calendar_slots cs ON (cs.fixture_id = f.id OR (f.calendar_date != '' AND cs.slot_date = f.calendar_date))
+        WHERE f.id = ?
+        LIMIT 1
+    ''', (fixture_id,)).fetchone()
+    if not row:
+        return None
+
+    d = dict(row)
+    addr_map = get_club_addresses_map(conn)
+    if not d.get('start_time') and d.get('cal_start_time'):
+        d['start_time'] = d['cal_start_time']
+    if not d.get('format_rinks') and d.get('cal_format_rinks'):
+        d['format_rinks'] = d['cal_format_rinks']
+
+    # Pretty date formatting
+    try:
+        dt = date.fromisoformat(d['fixture_date'])
+        d['pretty_date'] = dt.strftime('%A, %d %B %Y')
+    except Exception:
+        d['pretty_date'] = d['fixture_date']
+
+    if d.get('venue') == 'Away':
+        raw_addr = d.get('venue_address') or d.get('cal_venue_address') or ''
+        resolved_addr = resolve_away_address(raw_addr, d.get('opponent', ''), addr_map)
+        d['venue_address'] = resolved_addr
+        d['maps_url'] = build_google_maps_url(resolved_addr)
+    else:
+        d['venue_address'] = HOME_GROUND_ADDRESS
+        d['maps_url'] = build_google_maps_url(HOME_GROUND_ADDRESS)
+
+    has_played = d['match_id'] is not None
+    d['is_played'] = has_played
+    if has_played:
+        d['agg_home'] = int(d['rink1_home'] + d['rink2_home'] + d['rink3_home'] + d['rink4_home'])
+        d['agg_away'] = int(d['rink1_away'] + d['rink2_away'] + d['rink3_away'] + d['rink4_away'])
+        d['agg_diff'] = d['agg_home'] - d['agg_away']
+        hp = float(d['home_points'] or 0)
+        ap = float(d['away_points'] or 0)
+        if hp > ap:
+            d['result'] = 'WON'
+            d['result_class'] = 'outcome-win'
+        elif ap > hp:
+            d['result'] = 'LOST'
+            d['result_class'] = 'outcome-loss'
+        else:
+            d['result'] = 'DRAW'
+            d['result_class'] = 'outcome-draw'
+        d['hp_disp'] = _fmt_pts_val(hp)
+        d['ap_disp'] = _fmt_pts_val(ap)
+    else:
+        d['result'] = 'SCHEDULED'
+        d['result_class'] = 'outcome-scheduled'
+    return d
 
 
 def get_season_stats(conn):
@@ -237,22 +1190,26 @@ def get_season_stats(conn):
         'shot_diff': total_home_shots - total_away_shots,
         'wins': wins,
         'draws': draws,
-        'losses': losses
+        'losses': losses,
     }
 
 
 def get_fixtures_with_results(conn):
     """
     Returns fixtures ordered by date, joined with any corresponding match record.
-    Matches are matched either by f.match_id = m.id OR (f.fixture_date = m.match_date AND f.opponent = m.opponent).
     """
+    addr_map = get_club_addresses_map(conn)
     query = '''
-        SELECT 
+        SELECT
             f.id as fixture_id,
             f.fixture_date,
             f.opponent,
             f.venue,
             f.match_type,
+            f.start_time,
+            f.format_rinks,
+            f.calendar_date,
+            f.venue_address,
             m.id as match_id,
             m.home_points,
             m.away_points,
@@ -263,10 +1220,18 @@ def get_fixtures_with_results(conn):
         ORDER BY f.fixture_date ASC, f.id ASC
     '''
     rows = conn.execute(query).fetchall()
-    
+
     fixtures_list = []
     for r in rows:
         d = dict(r)
+        if d.get('venue') == 'Away':
+            resolved_addr = resolve_away_address(d.get('venue_address', ''), d.get('opponent', ''), addr_map)
+            d['venue_address'] = resolved_addr
+            d['maps_url'] = build_google_maps_url(resolved_addr)
+        else:
+            d['venue_address'] = HOME_GROUND_ADDRESS
+            d['maps_url'] = build_google_maps_url(HOME_GROUND_ADDRESS)
+
         has_played = d['match_id'] is not None
         d['is_played'] = has_played
         if has_played:
@@ -290,6 +1255,371 @@ def get_fixtures_with_results(conn):
     return fixtures_list
 
 
+def infer_match_type(format_rinks: str, explicit_type: str = '') -> str:
+    if explicit_type in ('NCL', 'Friendly'):
+        return explicit_type
+    if format_rinks and ('ncl' in format_rinks.lower() or 'league' in format_rinks.lower()):
+        return 'NCL'
+    return 'Friendly'
+
+
+def sync_confirmed_slot_to_fixtures(conn, slot_date: str, opponent: str, venue: str, match_type: str, start_time: str = '', format_rinks: str = '', venue_address: str = ''):
+    """
+    Ensures a Confirmed 2027 calendar slot has a linked record in the Score Tracker's fixtures table.
+    """
+    cursor = conn.cursor()
+    slot = cursor.execute('SELECT fixture_id, match_id FROM calendar_slots WHERE slot_date = ?', (slot_date,)).fetchone()
+    norm_venue = 'Away' if venue == 'Away' else 'Home'
+    norm_type = 'NCL' if match_type == 'NCL' else 'Friendly'
+    norm_addr = (venue_address or '').strip()[:300] if norm_venue == 'Away' else ''
+
+    existing_fixture_id = slot['fixture_id'] if slot else None
+    if existing_fixture_id:
+        existing_row = cursor.execute('SELECT id FROM fixtures WHERE id = ?', (existing_fixture_id,)).fetchone()
+        if existing_row:
+            cursor.execute('''
+                UPDATE fixtures
+                SET fixture_date = ?, opponent = ?, venue = ?, match_type = ?, start_time = ?, format_rinks = ?, calendar_date = ?, venue_address = ?
+                WHERE id = ?
+            ''', (slot_date, opponent, norm_venue, norm_type, start_time, format_rinks, slot_date, norm_addr, existing_fixture_id))
+            return existing_fixture_id
+
+    # Check if an identical fixture already exists
+    matched_fix = cursor.execute(
+        'SELECT id FROM fixtures WHERE calendar_date = ? OR (fixture_date = ? AND opponent = ?)',
+        (slot_date, slot_date, opponent)
+    ).fetchone()
+    if matched_fix:
+        fid = matched_fix['id']
+        cursor.execute('''
+            UPDATE fixtures
+            SET opponent = ?, venue = ?, match_type = ?, start_time = ?, format_rinks = ?, calendar_date = ?, venue_address = ?
+            WHERE id = ?
+        ''', (opponent, norm_venue, norm_type, start_time, format_rinks, slot_date, norm_addr, fid))
+    else:
+        cursor.execute('''
+            INSERT INTO fixtures (fixture_date, opponent, venue, match_type, start_time, format_rinks, calendar_date, venue_address)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ''', (slot_date, opponent, norm_venue, norm_type, start_time, format_rinks, slot_date, norm_addr))
+        fid = cursor.lastrowid
+
+    cursor.execute('UPDATE calendar_slots SET fixture_id = ? WHERE slot_date = ?', (fid, slot_date))
+    return fid
+
+
+def unlink_unplayed_fixture_for_slot(conn, slot_date: str):
+    """Removes a calendar-linked fixture only if it has not been played/scored yet."""
+    cursor = conn.cursor()
+    slot = cursor.execute('SELECT fixture_id FROM calendar_slots WHERE slot_date = ?', (slot_date,)).fetchone()
+    if slot and slot['fixture_id']:
+        fix = cursor.execute('SELECT id, match_id FROM fixtures WHERE id = ?', (slot['fixture_id'],)).fetchone()
+        if fix and not fix['match_id']:
+            cursor.execute('DELETE FROM fixtures WHERE id = ?', (fix['id'],))
+        cursor.execute('UPDATE calendar_slots SET fixture_id = NULL WHERE slot_date = ?', (slot_date,))
+
+
+def format_pretty_date(iso_str: str) -> str:
+    try:
+        dt = date.fromisoformat(iso_str)
+        return f"{DAY_FULL_NAMES[dt.weekday()]}, {dt.day} {dt.strftime('%B %Y')}"
+    except Exception:
+        return iso_str
+
+
+def format_short_date(iso_str: str) -> str:
+    try:
+        dt = date.fromisoformat(iso_str)
+        return f"{dt.day} {dt.strftime('%b')}"
+    except Exception:
+        return iso_str
+
+
+def get_calendar_2027_data(conn, month_filter: str, dow_filter: str, state_filter: str, secretary_mode: bool):
+    """
+    Loads all 2027 season slots, computes summary counts across target match days (and custom slots),
+    applies user filters, and builds both monthly grouped lists and Mon-Sun calendar grid weeks.
+    """
+    addr_map = get_club_addresses_map(conn)
+    query = '''
+        SELECT
+            s.*,
+            r.id AS req_id,
+            r.visiting_club AS req_club,
+            r.contact_name AS req_contact,
+            r.contact_email AS req_email,
+            r.contact_phone AS req_phone,
+            r.preferred_venue AS req_venue,
+            r.venue_address AS req_address,
+            r.format_rinks AS req_format,
+            r.proposed_time AS req_time,
+            r.notes AS req_notes,
+            r.created_at AS req_created_at,
+            m.id AS linked_match_id,
+            m.home_points AS match_home_pts,
+            m.away_points AS match_away_pts,
+            (m.rink1_home + m.rink2_home + m.rink3_home + m.rink4_home) AS match_agg_home,
+            (m.rink1_away + m.rink2_away + m.rink3_away + m.rink4_away) AS match_agg_away
+        FROM calendar_slots s
+        LEFT JOIN fixture_requests r ON s.active_request_id = r.id AND r.status = 'Pending'
+        LEFT JOIN matches m ON (
+            s.match_id = m.id
+            OR (s.state = 'Confirmed' AND s.opponent != '' AND m.match_date = s.slot_date AND m.opponent = s.opponent)
+        )
+        WHERE s.slot_date >= ? AND s.slot_date <= ?
+        ORDER BY s.slot_date ASC
+    '''
+    rows = conn.execute(query, (SEASON_2027_START.isoformat(), SEASON_2027_END.isoformat())).fetchall()
+
+    all_slots = []
+    slot_map = {}
+
+    # Counts across target days + any non-target days that have active non-default states
+    counts = {
+        'available': 0,
+        'pending': 0,
+        'confirmed': 0,
+        'blocked_custom': 0,
+        'target_total': 0,
+    }
+
+    for r in rows:
+        s = dict(r)
+        dt = date.fromisoformat(s['slot_date'])
+        s['month_num'] = dt.month
+        s['day_num'] = dt.day
+        s['weekday_idx'] = dt.weekday()
+        s['pretty_date'] = format_pretty_date(s['slot_date'])
+        s['short_date'] = format_short_date(s['slot_date'])
+        s['is_default_non_match'] = (
+            s['is_target_day'] == 0
+            and s['state'] == 'Blocked / Club Event'
+            and (s['event_title'] or '').strip().lower() in ('', 'non-match day')
+            and not (s['public_notes'] or '').strip()
+            and not (s['internal_notes'] or '').strip()
+        )
+
+        # Resolve away venue address & Google Maps link
+        if s['state'] == 'Confirmed' and s.get('venue') == 'Away':
+            resolved_addr = resolve_away_address(s.get('venue_address', ''), s.get('opponent', ''), addr_map)
+            s['display_address'] = resolved_addr
+            s['maps_url'] = build_google_maps_url(resolved_addr)
+        elif s['state'] == 'Pending Request' and (s.get('req_venue') == 'Away' or s.get('venue') == 'Away'):
+            club_for_addr = s.get('req_club') or s.get('opponent') or ''
+            raw_addr = s.get('req_address') or s.get('venue_address') or ''
+            resolved_addr = resolve_away_address(raw_addr, club_for_addr, addr_map)
+            s['display_address'] = resolved_addr
+            s['maps_url'] = build_google_maps_url(resolved_addr)
+        else:
+            s['display_address'] = ''
+            s['maps_url'] = ''
+
+        # Match result linkage for confirmed slots
+        if s['linked_match_id'] is not None:
+            hp = float(s['match_home_pts'] or 0)
+            ap = float(s['match_away_pts'] or 0)
+            s['is_played'] = True
+            s['hp_disp'] = int(hp) if hp.is_integer() else hp
+            s['ap_disp'] = int(ap) if ap.is_integer() else ap
+            if hp > ap:
+                s['match_result'] = 'WON'
+                s['match_result_class'] = 'outcome-win'
+            elif ap > hp:
+                s['match_result'] = 'LOST'
+                s['match_result_class'] = 'outcome-loss'
+            else:
+                s['match_result'] = 'DRAW'
+                s['match_result_class'] = 'outcome-draw'
+        else:
+            s['is_played'] = False
+            s['match_result'] = ''
+            s['match_result_class'] = ''
+
+        # Strip sensitive fields when NOT in secretary mode (defense in depth)
+        if not secretary_mode:
+            s['internal_notes'] = ''
+            s['req_contact'] = ''
+            s['req_email'] = ''
+            s['req_phone'] = ''
+            s['req_notes'] = ''
+
+        if s['is_target_day']:
+            counts['target_total'] += 1
+        if s['state'] == 'Available':
+            counts['available'] += 1
+        elif s['state'] == 'Pending Request':
+            counts['pending'] += 1
+        elif s['state'] == 'Confirmed':
+            counts['confirmed'] += 1
+        elif s['state'] == 'Blocked / Club Event' and not s['is_default_non_match']:
+            counts['blocked_custom'] += 1
+
+        all_slots.append(s)
+        slot_map[s['slot_date']] = s
+
+    # Apply filters for the schedule list
+    filtered_slots = []
+    for s in all_slots:
+        # Month filter
+        if month_filter != 'all' and str(s['month_num']) != month_filter:
+            continue
+
+        # Day of Week filter
+        if dow_filter == 'target':
+            # Show primary Sun/Tue/Thu match days PLUS any other day that has a real event/booking
+            if not s['is_target_day'] and s['is_default_non_match']:
+                continue
+        elif dow_filter in ('Sun', 'Tue', 'Thu'):
+            if s['day_of_week'] != dow_filter:
+                continue
+        elif dow_filter == 'all_days':
+            pass
+
+        # State filter
+        if state_filter != 'all':
+            if s['state'] != state_filter:
+                continue
+            # When specifically filtering Blocked / Club Event on default target filter, hide plain non-match days unless All Days selected
+            if state_filter == 'Blocked / Club Event' and dow_filter != 'all_days' and s['is_default_non_match']:
+                continue
+
+        filtered_slots.append(s)
+
+    # Group filtered slots by month
+    months_grouped = []
+    for m_num in (4, 5, 6, 7, 8):
+        if month_filter != 'all' and str(m_num) != month_filter:
+            continue
+        m_slots = [s for s in filtered_slots if s['month_num'] == m_num]
+        months_grouped.append({
+            'month_num': m_num,
+            'month_name': MONTH_NAMES[m_num],
+            'slots': m_slots,
+        })
+
+    # Build Mon-Sun calendar grid per month (Apr-Aug 2027)
+    cal_obj = py_calendar.Calendar(firstweekday=0)  # Monday first
+    month_grids = []
+    for m_num in (4, 5, 6, 7, 8):
+        if month_filter != 'all' and str(m_num) != month_filter:
+            continue
+        weeks = []
+        for week in cal_obj.monthdatescalendar(2027, m_num):
+            week_cells = []
+            has_in_season = False
+            for d in week:
+                iso = d.isoformat()
+                in_month = (d.month == m_num)
+                in_season = (SEASON_2027_START <= d <= SEASON_2027_END)
+                if in_month and in_season:
+                    has_in_season = True
+                slot = slot_map.get(iso) if in_season else None
+                # Check if slot matches state/dow highlight
+                dimmed = False
+                if slot:
+                    if state_filter != 'all' and slot['state'] != state_filter:
+                        dimmed = True
+                    if dow_filter in ('Sun', 'Tue', 'Thu') and slot['day_of_week'] != dow_filter:
+                        dimmed = True
+                week_cells.append({
+                    'date_iso': iso,
+                    'day_num': d.day,
+                    'in_month': in_month,
+                    'in_season': in_season,
+                    'slot': slot,
+                    'dimmed': dimmed,
+                })
+            if has_in_season:
+                weeks.append(week_cells)
+        month_grids.append({
+            'month_num': m_num,
+            'month_name': MONTH_NAMES[m_num],
+            'weeks': weeks,
+        })
+
+    # Pending requests queue (Secretary only!)
+    pending_requests = []
+    if secretary_mode:
+        req_rows = conn.execute('''
+            SELECT r.*, s.day_of_week, s.venue_preference
+            FROM fixture_requests r
+            JOIN calendar_slots s ON s.slot_date = r.slot_date
+            WHERE r.status = 'Pending'
+            ORDER BY r.slot_date ASC, r.created_at ASC
+        ''').fetchall()
+        for rr in req_rows:
+            rd = dict(rr)
+            rd['pretty_date'] = format_pretty_date(rd['slot_date'])
+            if rd.get('preferred_venue') == 'Away':
+                resolved_req_addr = resolve_away_address(rd.get('venue_address', ''), rd.get('visiting_club', ''), addr_map)
+                rd['display_address'] = resolved_req_addr
+                rd['maps_url'] = build_google_maps_url(resolved_req_addr)
+            else:
+                rd['display_address'] = ''
+                rd['maps_url'] = ''
+            pending_requests.append(rd)
+
+    # Confirmed fixtures summary text (for easy copy/share)
+    confirmed_slots = [s for s in all_slots if s['state'] == 'Confirmed']
+    summary_lines = [
+        "NORTHWICK BOWLING CLUB (Blockley, Moreton-in-Marsh, GL56 9BB)",
+        "2027 Season Confirmed Fixtures (29 Apr – 27 Aug 2027)",
+        "=" * 54,
+    ]
+    if not confirmed_slots:
+        summary_lines.append("No confirmed 2027 fixtures yet.")
+    else:
+        for cs in confirmed_slots:
+            venue_tag = cs['venue'] or 'TBC'
+            time_tag = f" | {cs['start_time']}" if cs['start_time'] else ""
+            fmt_tag = f" | {cs['format_rinks']}" if cs['format_rinks'] else ""
+            type_tag = f" [{cs['match_type']}]" if cs['match_type'] else ""
+            line = f"{cs['day_of_week']} {cs['short_date']} 2027 | vs {cs['opponent'] or 'TBC'} ({venue_tag}){type_tag}{fmt_tag}{time_tag}"
+            if cs['venue'] == 'Away' and cs.get('display_address'):
+                line += f" | Address: {cs['display_address']} ({cs['maps_url']})"
+            if cs['public_notes']:
+                line += f" — {cs['public_notes']}"
+            summary_lines.append(line)
+    fixture_summary_text = "\n".join(summary_lines)
+
+    return {
+        'counts': counts,
+        'months_grouped': months_grouped,
+        'month_grids': month_grids,
+        'filtered_total': len(filtered_slots),
+        'pending_requests': pending_requests,
+        'confirmed_count': len(confirmed_slots),
+        'fixture_summary_text': fixture_summary_text,
+    }
+
+
+def ics_escape(value: str) -> str:
+    """Escapes text safely according to RFC 5545 and strips control chars to prevent header injection."""
+    if not value:
+        return ''
+    text = str(value).replace('\r\n', '\n').replace('\r', '\n')
+    text = text.replace('\\', '\\\\').replace(';', '\\;').replace(',', '\\,').replace('\n', '\\n')
+    return text
+
+
+def parse_start_time_hm(time_str: str):
+    """Parses HH:MM (24h) or simple time strings; returns (hour, minute) or None."""
+    if not time_str:
+        return None
+    m = re.match(r'^(\d{1,2}):(\d{2})(?:\s*(am|pm))?$', time_str.strip(), re.IGNORECASE)
+    if not m:
+        return None
+    h = int(m.group(1))
+    mi = int(m.group(2))
+    ampm = (m.group(3) or '').lower()
+    if ampm == 'pm' and h < 12:
+        h += 12
+    elif ampm == 'am' and h == 12:
+        h = 0
+    if 0 <= h <= 23 and 0 <= mi <= 59:
+        return h, mi
+    return None
+
+
 @app.route('/assets/aistudio/<path:filename>')
 def serve_aistudio_asset(filename):
     return send_from_directory('public/assets/aistudio', filename)
@@ -297,19 +1627,32 @@ def serve_aistudio_asset(filename):
 
 @app.route('/')
 def index():
-    # Supports ?view=fixtures, ?view=results, or ?view=record (defaults to fixtures if fixtures exist, else results)
     view = request.args.get('view', '').strip()
     filter_type = request.args.get('filter', 'all').strip()
+
+    # 2027 Calendar filters
+    cal_month = request.args.get('month', 'all').strip()
+    if cal_month not in ('all', '4', '5', '6', '7', '8'):
+        cal_month = 'all'
+    cal_dow = request.args.get('dow', 'target').strip()
+    if cal_dow not in ('target', 'Sun', 'Tue', 'Thu', 'all_days'):
+        cal_dow = 'target'
+    cal_state = request.args.get('state', 'all').strip()
+    if cal_state not in ('all', *SLOT_STATES):
+        cal_state = 'all'
+    cal_layout = request.args.get('layout', 'list').strip()
+    if cal_layout not in ('list', 'grid'):
+        cal_layout = 'list'
 
     conn = get_db()
     stats = get_season_stats(conn)
     fixtures = get_fixtures_with_results(conn)
+    sec_mode = is_secretary()
+    sec_auth = secretary_auth_status(conn)
 
-    # If no view explicitly requested: default to fixtures if fixtures are present, otherwise results
-    if not view:
-        view = 'fixtures' if len(fixtures) > 0 else 'results'
+    if view not in ('calendar', 'fixtures', 'results', 'record', 'secretaries'):
+        view = 'calendar'
 
-    # Filtered matches for results view
     cursor = conn.cursor()
     if filter_type in ('NCL', 'Friendly'):
         matches = cursor.execute(
@@ -323,7 +1666,7 @@ def index():
     fixture_counts = {
         'total': len(fixtures),
         'upcoming': sum(1 for f in fixtures if not f['is_played']),
-        'played': sum(1 for f in fixtures if f['is_played'])
+        'played': sum(1 for f in fixtures if f['is_played']),
     }
 
     # NCL-specific Matches played/remaining calculations
@@ -345,17 +1688,43 @@ def index():
         'played': played_matches,
         'ncl_total': ncl_total,
         'ncl_played': ncl_played,
-        'ncl_remaining': ncl_remaining
+        'ncl_remaining': ncl_remaining,
     }
+
+    cal_data = get_calendar_2027_data(conn, cal_month, cal_dow, cal_state, sec_mode)
+    known_clubs = get_known_club_names(conn)
+    club_secretaries = []
+    club_secretaries_map = {}
+    secretaries_filled_count = 0
+    if sec_mode:
+        club_secretaries = get_club_secretaries(conn)
+        secretaries_filled_count = sum(1 for s in club_secretaries if s['has_details'])
+        for s in club_secretaries:
+            if s['has_details']:
+                payload = {
+                    'club_name': s['club_name'],
+                    'contact_name': s['contact_name'],
+                    'contact_email': s['contact_email'],
+                    'contact_phone': s['contact_phone'],
+                    'address': s['address'],
+                }
+                club_secretaries_map[s['club_name'].strip().lower()] = payload
+                norm_k = normalize_club_key(s['club_name'])
+                if norm_k:
+                    club_secretaries_map[norm_k] = payload
+
+    historical_results = get_historical_results(conn)
+    club_addresses = get_club_addresses_list(conn)
+    has_club_pin_or_sec = bool(get_env_club_pin() or sec_auth['configured'])
     conn.close()
 
-    # Pre-fill support for record form from URL query parameters (e.g. from a fixture action)
     prefill = {
         'date': request.args.get('date', ''),
         'opponent': request.args.get('opponent', ''),
         'venue': request.args.get('venue', 'Home'),
         'match_type': request.args.get('type', 'NCL'),
-        'fixture_id': request.args.get('fixture_id', '')
+        'fixture_id': request.args.get('fixture_id', ''),
+        'calendar_date': request.args.get('calendar_date', ''),
     }
 
     return render_template_string(
@@ -363,13 +1732,348 @@ def index():
         active_view=view,
         current_filter=filter_type,
         matches=matches,
+        historical_results=historical_results,
+        club_addresses=club_addresses,
+        open_addresses=(request.args.get('addresses', '') == '1'),
+        open_import_old=(request.args.get('import_old', '') == '1'),
         fixtures=fixtures,
+        fixture_detail=None,
+        h2h_history=None,
         fixture_counts=fixture_counts,
         season_counts=season_counts,
         stats=stats,
         opponent_teams=OPPONENT_TEAMS,
-        prefill=prefill
+        known_clubs=known_clubs,
+        club_secretaries=club_secretaries,
+        club_secretaries_map=club_secretaries_map,
+        secretaries_filled_count=secretaries_filled_count,
+        common_formats=COMMON_FORMATS,
+        slot_states=SLOT_STATES,
+        venue_preferences=VENUE_PREFERENCES,
+        prefill=prefill,
+        cal_data=cal_data,
+        cal_month=cal_month,
+        cal_dow=cal_dow,
+        cal_state=cal_state,
+        cal_layout=cal_layout,
+        month_names=MONTH_NAMES,
+        is_secretary=sec_mode,
+        sec_auth=sec_auth,
+        has_club_pin_or_sec=has_club_pin_or_sec,
+        csrf_token=get_csrf_token(),
     )
+
+
+def _safe_local_next_url(candidate: str, fallback: str) -> str:
+    cand = (candidate or '').strip()
+    if cand.startswith('/') and not cand.startswith('//') and '\r' not in cand and '\n' not in cand:
+        return cand
+    return fallback
+
+
+@app.route('/fixture/<int:fixture_id>')
+def fixture_detail_view(fixture_id):
+    conn = get_db()
+    detail = get_fixture_detail(conn, fixture_id)
+    if not detail:
+        conn.close()
+        flash('Fixture not found.', 'error')
+        return redirect(url_for('index', view='fixtures'))
+
+    h2h = get_head_to_head_history(conn, detail['opponent'], exclude_match_id=detail.get('match_id'))
+    stats = get_season_stats(conn)
+    sec_mode = is_secretary()
+    sec_auth = secretary_auth_status(conn)
+    cal_data = get_calendar_2027_data(conn, 'all', 'target', 'all', sec_mode)
+    known_clubs = get_known_club_names(conn)
+    has_club_pin_or_sec = bool(get_env_club_pin() or sec_auth['configured'])
+    conn.close()
+
+    return render_template_string(
+        HTML_TEMPLATE,
+        active_view='fixture_detail',
+        current_filter='all',
+        matches=[],
+        historical_results=[],
+        club_addresses=[],
+        open_addresses=False,
+        open_import_old=(request.args.get('import_old', '') == '1'),
+        fixtures=[],
+        fixture_detail=detail,
+        h2h_history=h2h,
+        fixture_counts={'total': 0, 'upcoming': 0, 'played': 0},
+        season_counts={'total': 0, 'played': 0, 'ncl_total': 0, 'ncl_played': 0, 'ncl_remaining': 0},
+        stats=stats,
+        opponent_teams=OPPONENT_TEAMS,
+        known_clubs=known_clubs,
+        club_secretaries=[],
+        club_secretaries_map={},
+        secretaries_filled_count=0,
+        common_formats=COMMON_FORMATS,
+        slot_states=SLOT_STATES,
+        venue_preferences=VENUE_PREFERENCES,
+        prefill={'date': '', 'opponent': '', 'venue': 'Home', 'match_type': 'NCL', 'fixture_id': '', 'calendar_date': ''},
+        cal_data=cal_data,
+        cal_month='all',
+        cal_dow='target',
+        cal_state='all',
+        cal_layout='list',
+        month_names=MONTH_NAMES,
+        is_secretary=sec_mode,
+        sec_auth=sec_auth,
+        has_club_pin_or_sec=has_club_pin_or_sec,
+        csrf_token=get_csrf_token(),
+    )
+
+
+@app.route('/clubs/address/save', methods=['POST'])
+def save_team_address():
+    next_url = _safe_local_next_url(request.form.get('next_url', ''), '/?view=fixtures&addresses=1')
+    if not verify_csrf_and_origin():
+        flash('Session expired or invalid form submission. Please try again.', 'error')
+        return redirect(next_url)
+
+    conn = get_db()
+    pin = request.form.get('pin', '').strip()
+    if not verify_club_or_secretary_pin(conn, pin):
+        conn.close()
+        flash('Incorrect Club PIN (or sign into Secretary Mode). Cannot save team address.', 'error')
+        return redirect(next_url)
+
+    club_name = request.form.get('club_name', '').strip()[:120]
+    address = request.form.get('address', '').strip()[:300]
+    fixture_id_raw = request.form.get('fixture_id', '').strip()
+
+    if not club_name:
+        conn.close()
+        flash('Please enter a team or club name.', 'error')
+        return redirect(next_url)
+
+    upsert_club_address_only(conn, club_name, address)
+
+    if fixture_id_raw.isdigit():
+        fid = int(fixture_id_raw)
+        row = conn.execute('SELECT id, venue, calendar_date FROM fixtures WHERE id = ?', (fid,)).fetchone()
+        if row and row['venue'] == 'Away':
+            conn.execute('UPDATE fixtures SET venue_address = ? WHERE id = ?', (address, fid))
+            if row['calendar_date']:
+                conn.execute(
+                    "UPDATE calendar_slots SET venue_address = ?, updated_at = CURRENT_TIMESTAMP WHERE slot_date = ? AND venue = 'Away'",
+                    (address, row['calendar_date'])
+                )
+
+    conn.commit()
+    conn.close()
+    if address:
+        flash(f'Saved ground address for {club_name}.', 'success')
+    else:
+        flash(f'Cleared ground address for {club_name}.', 'success')
+    return redirect(next_url)
+
+
+@app.route('/clubs/address/import', methods=['POST'])
+def import_team_addresses():
+    next_url = _safe_local_next_url(request.form.get('next_url', ''), '/?view=fixtures&addresses=1')
+    if not verify_csrf_and_origin():
+        flash('Session expired or invalid form submission. Please try again.', 'error')
+        return redirect(next_url)
+
+    conn = get_db()
+    pin = request.form.get('pin', '').strip()
+    if not verify_club_or_secretary_pin(conn, pin):
+        conn.close()
+        flash('Incorrect Club PIN (or sign into Secretary Mode). Cannot import team addresses.', 'error')
+        return redirect(next_url)
+
+    raw_text = request.form.get('addresses_text', '').strip()
+    if 'addresses_file' in request.files:
+        uploaded = request.files['addresses_file']
+        if uploaded and uploaded.filename != '':
+            try:
+                content = uploaded.read(512 * 1024).decode('utf-8', errors='ignore')
+                if content.strip():
+                    raw_text = content + "\n" + raw_text
+            except Exception as exc:
+                conn.close()
+                flash(f'Error reading uploaded file: {exc}', 'error')
+                return redirect(next_url)
+
+    if not raw_text.strip():
+        conn.close()
+        flash('Please upload a file or paste team addresses.', 'error')
+        return redirect(next_url)
+
+    parsed = parse_team_addresses_text(raw_text)
+    if not parsed:
+        conn.close()
+        flash('Could not read any addresses. Use format: Team Name, Ground Address', 'error')
+        return redirect(next_url)
+
+    for item in parsed:
+        upsert_club_address_only(conn, item['club_name'], item['address'])
+
+    conn.commit()
+    conn.close()
+    flash(f'Saved ground addresses for {len(parsed)} team(s)!', 'success')
+    return redirect(next_url)
+
+
+@app.route('/results/import_historical', methods=['POST'])
+def import_historical_results():
+    next_url = _safe_local_next_url(request.form.get('next_url', ''), url_for('index', view='results'))
+    if not verify_csrf_and_origin():
+        flash('Session expired or invalid form submission. Please try again.', 'error')
+        return redirect(next_url)
+
+    conn = get_db()
+    pin = request.form.get('pin', '').strip()
+    if not verify_club_or_secretary_pin(conn, pin):
+        conn.close()
+        flash('Incorrect Club PIN (or sign into Secretary Mode). Cannot load old results.', 'error')
+        return redirect(next_url)
+
+    mode = request.form.get('import_mode', 'bulk').strip()
+    parsed = []
+
+    if mode == 'single':
+        raw_date = request.form.get('match_date', '').strip()
+        opponent = request.form.get('opponent', '').strip()[:120]
+        venue = 'Away' if request.form.get('venue', 'Home').strip() == 'Away' else 'Home'
+        match_type = request.form.get('match_type', 'NCL').strip()
+        if match_type not in ('NCL', 'Friendly', 'Club'):
+            match_type = 'NCL'
+        nw_shots = _parse_optional_int(request.form.get('northwick_shots', ''))
+        opp_shots = _parse_optional_int(request.form.get('opponent_shots', ''))
+        nw_pts = _parse_optional_float(request.form.get('northwick_points', ''))
+        opp_pts = _parse_optional_float(request.form.get('opponent_points', ''))
+        notes = request.form.get('notes', '').strip()[:300]
+
+        if not raw_date or not opponent:
+            conn.close()
+            flash('Please provide both the match date and opposing club.', 'error')
+            return redirect(next_url)
+        if nw_shots is None and opp_shots is None and nw_pts is None and opp_pts is None:
+            conn.close()
+            flash('Please enter shots or points for the past result.', 'error')
+            return redirect(next_url)
+
+        outcome = compute_historical_outcome(nw_shots, opp_shots, nw_pts, opp_pts) or 'DRAW'
+        parsed.append({
+            'match_date': normalize_match_date(raw_date),
+            'opponent': opponent,
+            'venue': venue,
+            'match_type': match_type,
+            'northwick_shots': nw_shots,
+            'opponent_shots': opp_shots,
+            'northwick_points': nw_pts,
+            'opponent_points': opp_pts,
+            'outcome': outcome,
+            'notes': notes,
+        })
+    else:
+        raw_text = request.form.get('historical_text', '').strip()
+        if 'historical_file' in request.files:
+            uploaded = request.files['historical_file']
+            if uploaded and uploaded.filename != '':
+                try:
+                    raw_bytes = uploaded.read(512 * 1024)
+                    file_text = raw_bytes.decode('utf-8', errors='ignore')
+                    if file_text.strip():
+                        raw_text = file_text + "\n" + raw_text
+                except Exception as exc:
+                    conn.close()
+                    flash(f'Error reading uploaded file: {exc}', 'error')
+                    return redirect(next_url)
+
+        if not raw_text.strip():
+            conn.close()
+            flash('No old results provided. Upload a CSV/TXT file or paste result lines.', 'error')
+            return redirect(next_url)
+
+        parsed = parse_historical_results_text(raw_text)
+        if not parsed:
+            conn.close()
+            flash('Could not parse any old results. Check the format (Date, Opponent, Venue, Competition, Northwick Shots, Opponent Shots).', 'error')
+            return redirect(next_url)
+
+    cursor = conn.cursor()
+    for item in parsed:
+        cursor.execute('''
+            INSERT INTO historical_results (
+                match_date, opponent, venue, match_type,
+                northwick_shots, opponent_shots, northwick_points, opponent_points,
+                outcome, notes
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ''', (
+            item['match_date'], item['opponent'], item['venue'], item['match_type'],
+            item['northwick_shots'], item['opponent_shots'],
+            item['northwick_points'], item['opponent_points'],
+            item['outcome'], item['notes'],
+        ))
+    conn.commit()
+    conn.close()
+
+    flash(f'Loaded {len(parsed)} old result(s) successfully!', 'success')
+    return redirect(next_url)
+
+
+@app.route('/results/historical/<int:hist_id>/delete', methods=['POST'])
+def delete_historical_result(hist_id):
+    next_url = _safe_local_next_url(request.form.get('next_url', ''), url_for('index', view='results'))
+    if not verify_csrf_and_origin():
+        flash('Session expired or invalid form submission. Please try again.', 'error')
+        return redirect(next_url)
+
+    conn = get_db()
+    pin = request.form.get('pin', '').strip()
+    if not verify_club_or_secretary_pin(conn, pin):
+        conn.close()
+        flash('Incorrect Club PIN (or sign into Secretary Mode). Cannot delete old result.', 'error')
+        return redirect(next_url)
+
+    conn.execute('DELETE FROM historical_results WHERE id = ?', (hist_id,))
+    conn.commit()
+    conn.close()
+    flash('Old result removed.', 'success')
+    return redirect(next_url)
+
+
+@app.route('/results/historical/clear', methods=['POST'])
+def clear_historical_results():
+    next_url = _safe_local_next_url(request.form.get('next_url', ''), url_for('index', view='results'))
+    if not verify_csrf_and_origin():
+        flash('Session expired or invalid form submission. Please try again.', 'error')
+        return redirect(next_url)
+
+    conn = get_db()
+    pin = request.form.get('pin', '').strip()
+    if not verify_club_or_secretary_pin(conn, pin):
+        conn.close()
+        flash('Incorrect Club PIN (or sign into Secretary Mode). Cannot clear old results.', 'error')
+        return redirect(next_url)
+
+    conn.execute('DELETE FROM historical_results')
+    conn.commit()
+    conn.close()
+    flash('All loaded old results cleared.', 'success')
+    return redirect(next_url)
+
+
+@app.route('/health')
+def health_check():
+    return jsonify({'status': 'ok'}), 200
+
+
+@app.route('/calendar')
+def calendar_view():
+    args = dict(request.args)
+    args['view'] = 'calendar'
+    return redirect(url_for('index', **args))
+
+
+@app.route('/secretaries')
+def secretaries_view():
+    return redirect(url_for('index', view='secretaries'))
 
 
 @app.route('/fixtures')
@@ -384,17 +2088,694 @@ def results_view():
 
 @app.route('/record')
 def record_view():
-    # Pass through any pre-fill query parameters
     args = dict(request.args)
     args['view'] = 'record'
     return redirect(url_for('index', **args))
 
 
+# ==========================================
+# FIXTURES SECRETARY AUTHENTICATION ROUTES
+# ==========================================
+
+@app.route('/secretary/setup', methods=['POST'])
+def secretary_setup():
+    if not verify_csrf_and_origin():
+        flash('Session verification failed. Please refresh and try again.', 'error')
+        return redirect(url_for('index', view='calendar'))
+
+    passcode = request.form.get('passcode', '').strip()
+    confirm_passcode = request.form.get('confirm_passcode', '').strip()
+
+    if len(passcode) < 4:
+        flash('Please choose a Secretary passcode of at least 4 characters.', 'error')
+        return redirect(url_for('index', view='calendar'))
+    if passcode != confirm_passcode:
+        flash('Passcodes do not match. Please try again.', 'error')
+        return redirect(url_for('index', view='calendar'))
+
+    conn = get_db()
+    auth_info = secretary_auth_status(conn)
+    if not auth_info['needs_setup']:
+        conn.close()
+        flash('Fixtures Secretary passcode is already configured.', 'error')
+        return redirect(url_for('index', view='calendar'))
+
+    hashed = hash_passcode(passcode)
+    # Atomic first-run claim
+    cursor = conn.cursor()
+    cursor.execute(
+        "INSERT OR IGNORE INTO app_settings (key, value) VALUES ('secretary_passcode_hash', ?)",
+        (hashed,)
+    )
+    claimed = cursor.rowcount == 1
+    conn.commit()
+    conn.close()
+
+    if not claimed:
+        flash('Fixtures Secretary passcode was already set.', 'error')
+        return redirect(url_for('index', view='calendar'))
+
+    session.permanent = True
+    session['is_secretary'] = True
+    flash('Fixtures Secretary passcode saved! You are now signed into Secretary Mode.', 'success')
+    return redirect(url_for('index', view='calendar'))
+
+
+@app.route('/secretary/login', methods=['POST'])
+def secretary_login():
+    if not verify_csrf_and_origin():
+        flash('Session verification failed. Please refresh and try again.', 'error')
+        return redirect(url_for('index', view='calendar'))
+
+    passcode = request.form.get('passcode', '').strip()
+    next_view = request.form.get('next_view', 'calendar').strip()
+    if next_view not in ('calendar', 'fixtures', 'results', 'record', 'secretaries'):
+        next_view = 'calendar'
+
+    conn = get_db()
+    ok = verify_secretary_credential(conn, passcode)
+    conn.close()
+
+    if not ok:
+        flash('Incorrect Fixtures Secretary passcode/PIN.', 'error')
+        return redirect(url_for('index', view=next_view))
+
+    session.permanent = True
+    session['is_secretary'] = True
+    flash('Fixtures Secretary Mode unlocked.', 'success')
+    return redirect(url_for('index', view=next_view))
+
+
+@app.route('/secretary/logout', methods=['POST'])
+def secretary_logout():
+    if not verify_csrf_and_origin():
+        flash('Session verification failed. Please refresh and try again.', 'error')
+        return redirect(url_for('index', view='calendar'))
+    session.pop('is_secretary', None)
+    flash('Signed out of Fixtures Secretary Mode.', 'success')
+    return redirect(url_for('index', view='calendar'))
+
+
+# ==========================================
+# 2027 CALENDAR & BOOKING ROUTES
+# ==========================================
+
+@app.route('/calendar/request', methods=['POST'])
+def submit_fixture_request():
+    if not verify_csrf_and_origin():
+        flash('Session verification failed. Please refresh and submit again.', 'error')
+        return redirect(url_for('index', view='calendar'))
+
+    slot_date = request.form.get('slot_date', '').strip()
+    visiting_club = request.form.get('visiting_club', '').strip()[:120]
+    contact_name = request.form.get('contact_name', '').strip()[:120]
+    contact_email = request.form.get('contact_email', '').strip()[:160]
+    contact_phone = request.form.get('contact_phone', '').strip()[:40]
+    preferred_venue = request.form.get('preferred_venue', 'Home').strip()
+    venue_address = request.form.get('venue_address', '').strip()[:300]
+    format_rinks = request.form.get('format_rinks', '').strip()[:120]
+    proposed_time = request.form.get('proposed_time', '').strip()[:30]
+    notes = request.form.get('notes', '').strip()[:800]
+
+    # Validate date is inside the 2027 season
+    try:
+        parsed_date = date.fromisoformat(slot_date)
+    except ValueError:
+        flash('Invalid date selected.', 'error')
+        return redirect(url_for('index', view='calendar'))
+
+    if not (SEASON_2027_START <= parsed_date <= SEASON_2027_END):
+        flash('Selected date is outside the 2027 season (29 Apr – 27 Aug 2027).', 'error')
+        return redirect(url_for('index', view='calendar'))
+
+    if not visiting_club or not contact_name or not contact_email:
+        flash('Please provide Opposing Club Name, Contact Name, and Email.', 'error')
+        return redirect(url_for('index', view='calendar'))
+
+    if not re.match(r'^[^@\s]+@[^@\s]+\.[^@\s]+$', contact_email):
+        flash('Please enter a valid email address.', 'error')
+        return redirect(url_for('index', view='calendar'))
+
+    if preferred_venue not in ('Home', 'Away'):
+        preferred_venue = 'Home'
+    if preferred_venue != 'Away':
+        venue_address = ''
+
+    if format_rinks not in ('NCL', 'Friendly', 'Club'):
+        format_rinks = 'NCL'
+
+    if not proposed_time:
+        # Saturday (5) / Sunday (6) default 14:00; weekdays default 18:30
+        proposed_time = '14:00' if parsed_date.weekday() in (5, 6) else '18:30'
+
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute('BEGIN IMMEDIATE')
+        slot = cursor.execute(
+            'SELECT state FROM calendar_slots WHERE slot_date = ?',
+            (slot_date,)
+        ).fetchone()
+
+        if not slot or slot['state'] != 'Available':
+            conn.rollback()
+            flash('Sorry, that date is no longer available for new fixture requests.', 'error')
+            return redirect(url_for('index', view='calendar'))
+
+        cursor.execute('''
+            INSERT INTO fixture_requests (
+                slot_date, visiting_club, contact_name, contact_email, contact_phone,
+                preferred_venue, venue_address, format_rinks, proposed_time, notes, status
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending')
+        ''', (
+            slot_date, visiting_club, contact_name, contact_email, contact_phone,
+            preferred_venue, venue_address, format_rinks, proposed_time, notes
+        ))
+        req_id = cursor.lastrowid
+
+        cursor.execute('''
+            UPDATE calendar_slots
+            SET state = 'Pending Request',
+                active_request_id = ?,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE slot_date = ?
+        ''', (req_id, slot_date))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        conn.close()
+        flash('Could not save your fixture request. Please try again.', 'error')
+        return redirect(url_for('index', view='calendar'))
+    conn.close()
+
+    flash(
+        f'Fixture request for {format_pretty_date(slot_date)} submitted by {visiting_club}! '
+        f'The slot is now marked Pending Request while Northwick\'s Fixtures Secretary reviews it.',
+        'success'
+    )
+    return redirect(url_for('index', view='calendar', month=str(parsed_date.month)))
+
+
+@app.route('/calendar/slot/update', methods=['POST'])
+def update_calendar_slot():
+    if not is_secretary() or not verify_csrf_and_origin():
+        flash('Fixtures Secretary authorization required.', 'error')
+        return redirect(url_for('index', view='calendar'))
+
+    slot_date = request.form.get('slot_date', '').strip()
+    try:
+        parsed_date = date.fromisoformat(slot_date)
+    except ValueError:
+        flash('Invalid date.', 'error')
+        return redirect(url_for('index', view='calendar'))
+
+    if not (SEASON_2027_START <= parsed_date <= SEASON_2027_END):
+        flash('Date is outside the 2027 season.', 'error')
+        return redirect(url_for('index', view='calendar'))
+
+    action = request.form.get('action', 'save').strip()
+    state = request.form.get('state', 'Available').strip()
+    if state not in SLOT_STATES:
+        state = 'Available'
+
+    venue_preference = request.form.get('venue_preference', 'Either').strip()
+    if venue_preference not in VENUE_PREFERENCES:
+        venue_preference = 'Either'
+
+    opponent = request.form.get('opponent', '').strip()[:120]
+    venue = request.form.get('venue', 'Home').strip()
+    if venue not in ('Home', 'Away', 'Flexible', ''):
+        venue = 'Home'
+    match_type = request.form.get('match_type', 'Friendly').strip()
+    if match_type not in ('NCL', 'Friendly'):
+        match_type = 'Friendly'
+
+    format_rinks = request.form.get('format_rinks', '').strip()[:120]
+    start_time = request.form.get('start_time', '').strip()[:30]
+    event_title = request.form.get('event_title', '').strip()[:120]
+    venue_address = request.form.get('venue_address', '').strip()[:300]
+    public_notes = request.form.get('public_notes', '').strip()[:500]
+    internal_notes = request.form.get('internal_notes', '').strip()[:800]
+
+    conn = get_db()
+    cursor = conn.cursor()
+
+    if action == 'cancel_fixture':
+        # Cancel confirmed fixture and reset date to Available
+        unlink_unplayed_fixture_for_slot(conn, slot_date)
+        cursor.execute('''
+            UPDATE calendar_slots
+            SET state = 'Available',
+                opponent = '',
+                venue = '',
+                venue_address = '',
+                format_rinks = '',
+                start_time = '',
+                event_title = '',
+                public_notes = '',
+                active_request_id = NULL,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE slot_date = ?
+        ''', (slot_date,))
+        conn.commit()
+        conn.close()
+        flash(f'Fixture on {format_pretty_date(slot_date)} cancelled and slot reopened as Available.', 'success')
+        return redirect(url_for('index', view='calendar', month=str(parsed_date.month)))
+
+    if state == 'Confirmed':
+        if not opponent:
+            conn.close()
+            flash('Please enter an Opponent name when setting a slot to Confirmed.', 'error')
+            return redirect(url_for('index', view='calendar', month=str(parsed_date.month)))
+        eff_venue = venue if venue in ('Home', 'Away') else 'Home'
+        eff_addr = venue_address if eff_venue == 'Away' else ''
+        cursor.execute('''
+            UPDATE calendar_slots
+            SET state = 'Confirmed',
+                venue_preference = ?,
+                opponent = ?,
+                venue = ?,
+                venue_address = ?,
+                match_type = ?,
+                format_rinks = ?,
+                start_time = ?,
+                event_title = '',
+                public_notes = ?,
+                internal_notes = ?,
+                active_request_id = NULL,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE slot_date = ?
+        ''', (
+            venue_preference, opponent, eff_venue, eff_addr, match_type,
+            format_rinks, start_time, public_notes, internal_notes, slot_date
+        ))
+        sync_confirmed_slot_to_fixtures(conn, slot_date, opponent, eff_venue, match_type, start_time, format_rinks, eff_addr)
+        if eff_venue == 'Away' and eff_addr:
+            upsert_club_secretary(conn, opponent, '', '', '', address=eff_addr, overwrite_blank=False)
+    elif state == 'Available':
+        unlink_unplayed_fixture_for_slot(conn, slot_date)
+        cursor.execute('''
+            UPDATE calendar_slots
+            SET state = 'Available',
+                venue_preference = ?,
+                opponent = '',
+                venue = '',
+                venue_address = '',
+                format_rinks = '',
+                start_time = '',
+                event_title = '',
+                public_notes = ?,
+                internal_notes = ?,
+                active_request_id = NULL,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE slot_date = ?
+        ''', (venue_preference, public_notes, internal_notes, slot_date))
+    elif state == 'Blocked / Club Event':
+        unlink_unplayed_fixture_for_slot(conn, slot_date)
+        cursor.execute('''
+            UPDATE calendar_slots
+            SET state = 'Blocked / Club Event',
+                venue_preference = ?,
+                opponent = '',
+                venue = '',
+                venue_address = '',
+                format_rinks = '',
+                start_time = ?,
+                event_title = ?,
+                public_notes = ?,
+                internal_notes = ?,
+                active_request_id = NULL,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE slot_date = ?
+        ''', (venue_preference, start_time, event_title or 'Club Event', public_notes, internal_notes, slot_date))
+    else:
+        # Pending Request manual override
+        eff_addr = venue_address if venue == 'Away' else ''
+        cursor.execute('''
+            UPDATE calendar_slots
+            SET state = 'Pending Request',
+                venue_preference = ?,
+                opponent = ?,
+                venue = ?,
+                venue_address = ?,
+                match_type = ?,
+                format_rinks = ?,
+                start_time = ?,
+                public_notes = ?,
+                internal_notes = ?,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE slot_date = ?
+        ''', (
+            venue_preference, opponent, venue, eff_addr, match_type,
+            format_rinks, start_time, public_notes, internal_notes, slot_date
+        ))
+
+    conn.commit()
+    conn.close()
+    flash(f'Updated {format_pretty_date(slot_date)} ({state}).', 'success')
+    return redirect(url_for('index', view='calendar', month=str(parsed_date.month)))
+
+
+@app.route('/calendar/request/<int:req_id>/approve', methods=['POST'])
+def approve_fixture_request(req_id):
+    if not is_secretary() or not verify_csrf_and_origin():
+        flash('Fixtures Secretary authorization required.', 'error')
+        return redirect(url_for('index', view='calendar'))
+
+    conn = get_db()
+    cursor = conn.cursor()
+    req = cursor.execute('SELECT * FROM fixture_requests WHERE id = ?', (req_id,)).fetchone()
+    if not req:
+        conn.close()
+        flash('Fixture request not found.', 'error')
+        return redirect(url_for('index', view='calendar'))
+
+    slot_date = req['slot_date']
+    opponent = request.form.get('opponent', '').strip()[:120] or req['visiting_club']
+    venue = request.form.get('venue', '').strip()
+    if venue not in ('Home', 'Away'):
+        venue = req['preferred_venue'] if req['preferred_venue'] in ('Home', 'Away') else 'Home'
+    format_rinks = request.form.get('format_rinks', '').strip()[:120] or req['format_rinks']
+    match_type = infer_match_type(format_rinks, request.form.get('match_type', '').strip())
+    start_time = request.form.get('start_time', '').strip()[:30] or req['proposed_time']
+    raw_addr = request.form.get('venue_address', '').strip()[:300] or (req['venue_address'] if 'venue_address' in req.keys() else '') or ''
+    venue_address = raw_addr if venue == 'Away' else ''
+    public_notes = request.form.get('public_notes', '').strip()[:500]
+    internal_notes = request.form.get('internal_notes', '').strip()[:800]
+
+    # Preserve visiting club contact info inside internal notes for secretary reference
+    contact_summary = f"Contact: {req['contact_name']} ({req['contact_email']}" + (
+        f", {req['contact_phone']})" if req['contact_phone'] else ")"
+    )
+    combined_internal = f"{internal_notes}\n{contact_summary}".strip() if internal_notes else contact_summary
+
+    cursor.execute('''
+        UPDATE fixture_requests
+        SET status = 'Approved', secretary_note = ?, resolved_at = CURRENT_TIMESTAMP
+        WHERE id = ?
+    ''', (internal_notes, req_id))
+
+    cursor.execute('''
+        UPDATE calendar_slots
+        SET state = 'Confirmed',
+            opponent = ?,
+            venue = ?,
+            venue_address = ?,
+            match_type = ?,
+            format_rinks = ?,
+            start_time = ?,
+            event_title = '',
+            public_notes = ?,
+            internal_notes = ?,
+            active_request_id = NULL,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE slot_date = ?
+    ''', (opponent, venue, venue_address, match_type, format_rinks, start_time, public_notes, combined_internal, slot_date))
+
+    sync_confirmed_slot_to_fixtures(conn, slot_date, opponent, venue, match_type, start_time, format_rinks, venue_address)
+
+    if request.form.get('save_secretary') == '1':
+        upsert_club_secretary(
+            conn,
+            opponent,
+            req['contact_name'],
+            req['contact_email'],
+            req['contact_phone'],
+            address=venue_address,
+            overwrite_blank=False,
+        )
+
+    conn.commit()
+    conn.close()
+
+    flash(f'Approved! Confirmed fixture vs {opponent} ({venue}) on {format_pretty_date(slot_date)} and linked to Score Tracker.', 'success')
+    return redirect(url_for('index', view='calendar'))
+
+
+@app.route('/calendar/request/<int:req_id>/decline', methods=['POST'])
+def decline_fixture_request(req_id):
+    if not is_secretary() or not verify_csrf_and_origin():
+        flash('Fixtures Secretary authorization required.', 'error')
+        return redirect(url_for('index', view='calendar'))
+
+    next_state = request.form.get('next_state', 'Available').strip()
+    if next_state not in ('Available', 'Blocked / Club Event'):
+        next_state = 'Available'
+    secretary_note = request.form.get('secretary_note', '').strip()[:500]
+    event_title = request.form.get('event_title', '').strip()[:120]
+
+    conn = get_db()
+    cursor = conn.cursor()
+    req = cursor.execute('SELECT * FROM fixture_requests WHERE id = ?', (req_id,)).fetchone()
+    if not req:
+        conn.close()
+        flash('Fixture request not found.', 'error')
+        return redirect(url_for('index', view='calendar'))
+
+    slot_date = req['slot_date']
+    cursor.execute('''
+        UPDATE fixture_requests
+        SET status = 'Declined', secretary_note = ?, resolved_at = CURRENT_TIMESTAMP
+        WHERE id = ?
+    ''', (secretary_note, req_id))
+
+    cursor.execute('''
+        UPDATE calendar_slots
+        SET state = ?,
+            event_title = ?,
+            active_request_id = NULL,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE slot_date = ?
+    ''', (next_state, event_title if next_state == 'Blocked / Club Event' else '', slot_date))
+
+    conn.commit()
+    conn.close()
+
+    flash(f'Request from {req["visiting_club"]} declined. {format_pretty_date(slot_date)} is now {next_state}.', 'success')
+    return redirect(url_for('index', view='calendar'))
+
+
+@app.route('/calendar/export.ics')
+def export_calendar_ics():
+    """Exports all Confirmed 2027 fixtures as a standard RFC 5545 .ics calendar file."""
+    conn = get_db()
+    addr_map = get_club_addresses_map(conn)
+    confirmed = conn.execute('''
+        SELECT slot_date, opponent, venue, venue_address, match_type, format_rinks, start_time, public_notes
+        FROM calendar_slots
+        WHERE state = 'Confirmed' AND slot_date >= ? AND slot_date <= ?
+        ORDER BY slot_date ASC
+    ''', (SEASON_2027_START.isoformat(), SEASON_2027_END.isoformat())).fetchall()
+    conn.close()
+
+    now_utc = datetime.utcnow().strftime('%Y%m%dT%H%M%SZ')
+    lines = [
+        'BEGIN:VCALENDAR',
+        'VERSION:2.0',
+        'PRODID:-//Northwick Bowling Club//2027 Season Fixtures//EN',
+        'CALSCALE:GREGORIAN',
+        'METHOD:PUBLISH',
+        'X-WR-CALNAME:Northwick Bowling Club 2027 Fixtures',
+        'X-WR-TIMEZONE:Europe/London',
+    ]
+
+    for row in confirmed:
+        dt = date.fromisoformat(row['slot_date'])
+        opp = row['opponent'] or 'TBC'
+        venue = row['venue'] or 'Home'
+        mtype = row['match_type'] or 'Friendly'
+        fmt = row['format_rinks'] or ''
+        notes = row['public_notes'] or ''
+        away_addr = resolve_away_address(row['venue_address'] or '', opp, addr_map) if venue == 'Away' else ''
+        match_addr = HOME_GROUND_ADDRESS if venue == 'Home' else away_addr
+        summary = f"Northwick BC vs {opp} ({venue} - {mtype})"
+        location = (
+            HOME_GROUND_ADDRESS
+            if venue == 'Home'
+            else (away_addr or f"{opp} Bowling Club")
+        )
+        desc_parts = [f"Northwick Bowling Club vs {opp}", f"Venue: {venue}", f"Competition: {mtype}"]
+        if match_addr:
+            desc_parts.append(f"Address: {match_addr}")
+            desc_parts.append(f"Google Maps: {build_google_maps_url(match_addr)}")
+        if fmt:
+            desc_parts.append(f"Format: {fmt}")
+        if notes:
+            desc_parts.append(f"Notes: {notes}")
+        description = "\n".join(desc_parts)
+
+        hm = parse_start_time_hm(row['start_time'])
+        uid = f"nbc-2027-{row['slot_date']}@northwickbowlingclub.uk"
+
+        lines.append('BEGIN:VEVENT')
+        lines.append(f'UID:{ics_escape(uid)}')
+        lines.append(f'DTSTAMP:{now_utc}')
+        if hm:
+            start_dt = datetime(dt.year, dt.month, dt.day, hm[0], hm[1])
+            end_dt = start_dt + timedelta(hours=3)
+            lines.append(f"DTSTART;TZID=Europe/London:{start_dt.strftime('%Y%m%dT%H%M%S')}")
+            lines.append(f"DTEND;TZID=Europe/London:{end_dt.strftime('%Y%m%dT%H%M%S')}")
+        else:
+            next_day = dt + timedelta(days=1)
+            lines.append(f"DTSTART;VALUE=DATE:{dt.strftime('%Y%m%d')}")
+            lines.append(f"DTEND;VALUE=DATE:{next_day.strftime('%Y%m%d')}")
+        lines.append(f'SUMMARY:{ics_escape(summary)}')
+        lines.append(f'LOCATION:{ics_escape(location)}')
+        lines.append(f'DESCRIPTION:{ics_escape(description)}')
+        lines.append('END:VEVENT')
+
+    lines.append('END:VCALENDAR')
+    ics_body = '\r\n'.join(lines) + '\r\n'
+    return Response(
+        ics_body,
+        mimetype='text/calendar; charset=utf-8',
+        headers={'Content-Disposition': 'attachment; filename="northwick_bc_2027_fixtures.ics"'}
+    )
+
+
+@app.route('/calendar/export.txt')
+def export_calendar_txt():
+    """Exports a clean plain-text summary of confirmed 2027 fixtures."""
+    conn = get_db()
+    cal_data = get_calendar_2027_data(conn, 'all', 'all_days', 'Confirmed', False)
+    conn.close()
+    return Response(
+        cal_data['fixture_summary_text'] + '\n',
+        mimetype='text/plain; charset=utf-8',
+        headers={'Content-Disposition': 'attachment; filename="northwick_bc_2027_fixtures.txt"'}
+    )
+
+
+# ==========================================
+# CLUB FIXTURE SECRETARIES DIRECTORY ROUTES
+# ==========================================
+
+@app.route('/secretaries/save', methods=['POST'])
+def save_club_secretary():
+    if not is_secretary() or not verify_csrf_and_origin():
+        flash('Fixtures Secretary authorization required.', 'error')
+        return redirect(url_for('index', view='secretaries'))
+
+    sec_id = request.form.get('secretary_id', '').strip()
+    club_name = request.form.get('club_name', '').strip()[:120]
+    contact_name = request.form.get('contact_name', '').strip()[:120]
+    contact_email = request.form.get('contact_email', '').strip()[:160]
+    contact_phone = request.form.get('contact_phone', '').strip()[:40]
+    address = request.form.get('address', '').strip()[:300]
+    notes = request.form.get('notes', '').strip()[:400]
+
+    if not club_name:
+        flash('Please enter a Club Name.', 'error')
+        return redirect(url_for('index', view='secretaries'))
+
+    if contact_email and not re.match(r'^[^@\s]+@[^@\s]+\.[^@\s]+$', contact_email):
+        flash('Please enter a valid email address (or leave it blank).', 'error')
+        return redirect(url_for('index', view='secretaries'))
+
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        if sec_id and sec_id.isdigit():
+            conflict = cursor.execute(
+                'SELECT id FROM club_secretaries WHERE club_name = ? COLLATE NOCASE AND id != ?',
+                (club_name, int(sec_id))
+            ).fetchone()
+            if conflict:
+                conn.close()
+                flash(f'Another entry already exists for "{club_name}". Please edit that entry instead.', 'error')
+                return redirect(url_for('index', view='secretaries'))
+            cursor.execute('''
+                UPDATE club_secretaries
+                SET club_name = ?, contact_name = ?, contact_email = ?, contact_phone = ?, address = ?, notes = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+            ''', (club_name, contact_name, contact_email, contact_phone, address, notes, int(sec_id)))
+            if cursor.rowcount == 0:
+                upsert_club_secretary(conn, club_name, contact_name, contact_email, contact_phone, notes, address=address, overwrite_blank=True)
+        else:
+            upsert_club_secretary(conn, club_name, contact_name, contact_email, contact_phone, notes, address=address, overwrite_blank=True)
+        conn.commit()
+    except sqlite3.IntegrityError:
+        conn.rollback()
+        conn.close()
+        flash(f'A secretary entry already exists for "{club_name}".', 'error')
+        return redirect(url_for('index', view='secretaries'))
+    conn.close()
+
+    flash(f'Saved fixture secretary details for {club_name}.', 'success')
+    return redirect(url_for('index', view='secretaries'))
+
+
+@app.route('/secretaries/delete/<int:sec_id>', methods=['POST'])
+def delete_club_secretary(sec_id):
+    if not is_secretary() or not verify_csrf_and_origin():
+        flash('Fixtures Secretary authorization required.', 'error')
+        return redirect(url_for('index', view='secretaries'))
+
+    conn = get_db()
+    conn.execute('DELETE FROM club_secretaries WHERE id = ?', (sec_id,))
+    conn.commit()
+    conn.close()
+
+    flash('Club secretary entry removed.', 'success')
+    return redirect(url_for('index', view='secretaries'))
+
+
+@app.route('/api/club-secretary', methods=['GET'])
+def lookup_club_secretary():
+    """Protected JSON lookup for auto-populating club secretary details in Secretary Mode."""
+    if not is_secretary():
+        resp = jsonify({'error': 'Secretary authorization required'})
+        resp.status_code = 401
+        resp.headers['Cache-Control'] = 'no-store'
+        return resp
+
+    club_query = request.args.get('club', '').strip()[:120]
+    if not club_query:
+        resp = jsonify({'found': False})
+        resp.headers['Cache-Control'] = 'no-store'
+        return resp
+
+    conn = get_db()
+    rows = get_club_secretaries(conn)
+    conn.close()
+
+    q_lower = club_query.lower()
+    q_norm = normalize_club_key(club_query)
+    matched = None
+    for s in rows:
+        if not s['has_details']:
+            continue
+        if s['club_name'].strip().lower() == q_lower or (q_norm and normalize_club_key(s['club_name']) == q_norm):
+            matched = s
+            break
+
+    if matched:
+        resp = jsonify({
+            'found': True,
+            'club_name': matched['club_name'],
+            'contact_name': matched['contact_name'],
+            'contact_email': matched['contact_email'],
+            'contact_phone': matched['contact_phone'],
+            'address': matched['address'],
+        })
+    else:
+        resp = jsonify({'found': False})
+    resp.headers['Cache-Control'] = 'no-store'
+    return resp
+
+
+# ==========================================
+# EXISTING SCORE TRACKER & FIXTURES ROUTES
+# ==========================================
+
 @app.route('/add', methods=['POST'])
 def add_match():
+    conn = get_db()
     pin = request.form.get('pin', '').strip()
-    if pin != CLUB_PIN:
-        flash('Incorrect Club PIN. Score entry rejected.', 'error')
+    if not verify_club_or_secretary_pin(conn, pin):
+        conn.close()
+        flash('Incorrect Club PIN (or sign into Secretary Mode). Score entry rejected.', 'error')
         return redirect(url_for('index', view='record'))
 
     match_date = request.form.get('match_date')
@@ -411,6 +2792,7 @@ def add_match():
         match_type = 'NCL'
 
     if not match_date or not opponent:
+        conn.close()
         flash('Please fill in both Match Date and Opponent name.', 'error')
         return redirect(url_for('index', view='record'))
 
@@ -424,13 +2806,13 @@ def add_match():
         r4_h = int(request.form.get('r4_h', 0))
         r4_a = int(request.form.get('r4_a', 0))
     except (ValueError, TypeError):
+        conn.close()
         flash('Please enter valid numeric scores for all rinks.', 'error')
         return redirect(url_for('index', view='record'))
 
     scores = [(r1_h, r1_a), (r2_h, r2_a), (r3_h, r3_a), (r4_h, r4_a)]
     home_pts, away_pts = calculate_points(scores)
 
-    conn = get_db()
     cursor = conn.cursor()
     cursor.execute('''
         INSERT INTO matches (
@@ -445,16 +2827,24 @@ def add_match():
     ''', (match_date, opponent, venue, match_type, r1_h, r1_a, r2_h, r2_a, r3_h, r3_a, r4_h, r4_a, home_pts, away_pts))
     new_match_id = cursor.lastrowid
 
-    # If linked to a specific fixture_id or matching fixture date/opponent, link fixture
+    # Link to fixtures table
     fixture_id = request.form.get('fixture_id', '').strip()
     if fixture_id and fixture_id.isdigit():
         cursor.execute('UPDATE fixtures SET match_id = ? WHERE id = ?', (new_match_id, int(fixture_id)))
     else:
         cursor.execute('''
-            UPDATE fixtures 
-            SET match_id = ? 
+            UPDATE fixtures
+            SET match_id = ?
             WHERE fixture_date = ? AND opponent = ? AND (match_id IS NULL OR match_id = 0)
         ''', (new_match_id, match_date, opponent))
+
+    # Link to 2027 calendar_slots if applicable
+    calendar_date = request.form.get('calendar_date', '').strip() or match_date
+    cursor.execute('''
+        UPDATE calendar_slots
+        SET match_id = ?
+        WHERE slot_date = ? AND state = 'Confirmed' AND (opponent = ? OR ? != '')
+    ''', (new_match_id, calendar_date, opponent, request.form.get('calendar_date', '').strip()))
 
     conn.commit()
     conn.close()
@@ -467,14 +2857,15 @@ def add_match():
 
 @app.route('/upload_fixtures', methods=['POST'])
 def upload_fixtures():
+    conn = get_db()
     pin = request.form.get('pin', '').strip()
-    if pin != CLUB_PIN:
-        flash('Incorrect Club PIN. Fixtures upload rejected.', 'error')
+    if not verify_club_or_secretary_pin(conn, pin):
+        conn.close()
+        flash('Incorrect Club PIN (or sign into Secretary Mode). Fixtures upload rejected.', 'error')
         return redirect(url_for('index', view='fixtures'))
 
     fixtures_text = request.form.get('fixtures_text', '').strip()
 
-    # Check if a file was uploaded
     if 'fixtures_file' in request.files:
         uploaded_file = request.files['fixtures_file']
         if uploaded_file and uploaded_file.filename != '':
@@ -483,26 +2874,49 @@ def upload_fixtures():
                 if content.strip():
                     fixtures_text = content + "\n" + fixtures_text
             except Exception as e:
+                conn.close()
                 flash(f'Error reading uploaded file: {str(e)}', 'error')
                 return redirect(url_for('index', view='fixtures'))
 
     if not fixtures_text.strip():
+        conn.close()
         flash('No fixture data provided. Please upload a file or paste fixtures.', 'error')
         return redirect(url_for('index', view='fixtures'))
 
     parsed_fixtures = parse_fixtures_text(fixtures_text)
     if not parsed_fixtures:
+        conn.close()
         flash('Could not parse any fixtures. Please check the format (Date, Opponent, Venue, Type).', 'error')
         return redirect(url_for('index', view='fixtures'))
 
-    conn = get_db()
     cursor = conn.cursor()
     inserted_count = 0
     for f in parsed_fixtures:
+        away_addr = f.get('venue_address', '') if f['venue'] == 'Away' else ''
         cursor.execute('''
-            INSERT INTO fixtures (fixture_date, opponent, venue, match_type)
-            VALUES (?, ?, ?, ?)
-        ''', (f['fixture_date'], f['opponent'], f['venue'], f['match_type']))
+            INSERT INTO fixtures (fixture_date, opponent, venue, match_type, venue_address)
+            VALUES (?, ?, ?, ?, ?)
+        ''', (f['fixture_date'], f['opponent'], f['venue'], f['match_type'], away_addr))
+        new_fid = cursor.lastrowid
+        # If the fixture falls in the 2027 calendar window, also mark that slot Confirmed
+        try:
+            fdt = date.fromisoformat(f['fixture_date'])
+            if SEASON_2027_START <= fdt <= SEASON_2027_END:
+                cursor.execute('''
+                    UPDATE calendar_slots
+                    SET state = 'Confirmed',
+                        opponent = ?,
+                        venue = ?,
+                        venue_address = ?,
+                        match_type = ?,
+                        event_title = '',
+                        fixture_id = ?,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE slot_date = ?
+                ''', (f['opponent'], f['venue'], away_addr, f['match_type'], new_fid, f['fixture_date']))
+                cursor.execute('UPDATE fixtures SET calendar_date = ? WHERE id = ?', (f['fixture_date'], new_fid))
+        except ValueError:
+            pass
         inserted_count += 1
     conn.commit()
     conn.close()
@@ -513,13 +2927,15 @@ def upload_fixtures():
 
 @app.route('/delete_fixture/<int:fixture_id>', methods=['POST'])
 def delete_fixture(fixture_id):
+    conn = get_db()
     pin = request.form.get('pin', '').strip()
-    if pin != CLUB_PIN:
-        flash('Incorrect Club PIN. Cannot delete fixture.', 'error')
+    if not verify_club_or_secretary_pin(conn, pin):
+        conn.close()
+        flash('Incorrect Club PIN (or sign into Secretary Mode). Cannot delete fixture.', 'error')
         return redirect(url_for('index', view='fixtures'))
 
-    conn = get_db()
     cursor = conn.cursor()
+    cursor.execute('UPDATE calendar_slots SET fixture_id = NULL WHERE fixture_id = ?', (fixture_id,))
     cursor.execute('DELETE FROM fixtures WHERE id = ?', (fixture_id,))
     conn.commit()
     conn.close()
@@ -530,13 +2946,15 @@ def delete_fixture(fixture_id):
 
 @app.route('/clear_fixtures', methods=['POST'])
 def clear_fixtures():
+    conn = get_db()
     pin = request.form.get('pin', '').strip()
-    if pin != CLUB_PIN:
-        flash('Incorrect Club PIN. Cannot reset fixtures.', 'error')
+    if not verify_club_or_secretary_pin(conn, pin):
+        conn.close()
+        flash('Incorrect Club PIN (or sign into Secretary Mode). Cannot clear fixtures.', 'error')
         return redirect(url_for('index', view='fixtures'))
 
-    conn = get_db()
     cursor = conn.cursor()
+    cursor.execute('UPDATE calendar_slots SET fixture_id = NULL')
     cursor.execute('DELETE FROM fixtures')
     try:
         cursor.execute("DELETE FROM sqlite_sequence WHERE name='fixtures'")
@@ -551,15 +2969,17 @@ def clear_fixtures():
 
 @app.route('/delete/<int:match_id>', methods=['POST'])
 def delete_match(match_id):
+    conn = get_db()
     pin = request.form.get('pin', '').strip()
-    if pin != CLUB_PIN:
-        flash('Incorrect Club PIN. Cannot delete match.', 'error')
+    if not verify_club_or_secretary_pin(conn, pin):
+        conn.close()
+        flash('Incorrect Club PIN (or sign into Secretary Mode). Cannot delete match.', 'error')
         return redirect(url_for('index', view='results'))
 
-    conn = get_db()
     cursor = conn.cursor()
     cursor.execute('DELETE FROM matches WHERE id = ?', (match_id,))
     cursor.execute('UPDATE fixtures SET match_id = NULL WHERE match_id = ?', (match_id,))
+    cursor.execute('UPDATE calendar_slots SET match_id = NULL WHERE match_id = ?', (match_id,))
     conn.commit()
     conn.close()
 
@@ -572,7 +2992,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Northwick Bowling Club - Match Tracker & Fixtures</title>
+    <title>Northwick Bowling Club — Score Tracker &amp; 2027 Season Calendar</title>
     <link rel="icon" type="image/png" href="/static/club_crest.png">
     <style>
         :root {
@@ -598,6 +3018,19 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             --ncl-bg: #dbeafe;
             --friendly-color: #7c2d12;
             --friendly-bg: #ffedd5;
+            /* 2027 Calendar Slot States */
+            --slot-avail-bg: #ecfdf5;
+            --slot-avail-border: #6ee7b7;
+            --slot-avail-text: #065f46;
+            --slot-pend-bg: #fffbeb;
+            --slot-pend-border: #fcd34d;
+            --slot-pend-text: #92400e;
+            --slot-conf-bg: #f0fdf4;
+            --slot-conf-border: #15803d;
+            --slot-conf-text: #0b4628;
+            --slot-block-bg: #f1f5f9;
+            --slot-block-border: #cbd5e1;
+            --slot-block-text: #475569;
         }
         * { box-sizing: border-box; }
         body {
@@ -605,137 +3038,139 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             background: var(--bg);
             color: var(--text);
             margin: 0;
-            padding: 16px 12px 48px;
+            padding: 16px 12px 56px;
             line-height: 1.5;
         }
         .container {
-            max-width: 820px;
+            max-width: 960px;
             margin: 0 auto;
         }
-        
-        /* Club Brand Header */
-        .club-header {
-            background: linear-gradient(135deg, #093c22 0%, #15803d 100%);
-            color: white;
-            border-radius: 16px;
-            padding: 22px 20px 20px;
-            text-align: center;
-            margin-bottom: 14px;
-            box-shadow: 0 4px 14px rgba(11, 70, 40, 0.22);
-            position: relative;
-            overflow: hidden;
-        }
-        .club-crest-container {
-            display: inline-block;
-            background: #ffffff;
-            padding: 6px;
-            border-radius: 16px;
-            box-shadow: 0 4px 12px rgba(0,0,0,0.2), 0 0 0 2px rgba(254, 240, 138, 0.6);
-            margin-bottom: 12px;
-            transition: transform 0.2s;
-        }
-        .club-crest-container:hover {
-            transform: scale(1.03);
-        }
-        .club-crest-img {
-            display: block;
-            height: 85px;
-            width: auto;
-            max-width: 100%;
-            object-fit: contain;
-        }
-        .club-header h1 {
-            font-size: 1.7rem;
-            margin: 0 0 4px 0;
-            font-weight: 800;
-            letter-spacing: -0.02em;
-        }
-        .club-tagline {
-            font-size: 0.92rem;
-            color: #d1fae5;
-            margin: 0 0 10px 0;
-        }
-        .club-link {
-            display: inline-flex;
-            align-items: center;
-            gap: 6px;
-            background: rgba(255, 255, 255, 0.18);
-            color: #fef08a;
-            padding: 4px 14px;
-            border-radius: 20px;
-            font-size: 0.8rem;
-            font-weight: 600;
-            text-decoration: none;
-            transition: background 0.2s;
-        }
-        .club-link:hover {
-            background: rgba(255, 255, 255, 0.28);
-        }
 
-        /* Main Menu Navigation */
-        .main-menu {
-            display: flex;
+        /* Clean Minimal Top Bar */
+        .top-bar {
             background: #ffffff;
             border: 1px solid var(--border);
+            border-top: 4px solid var(--primary);
             border-radius: 14px;
-            padding: 6px;
-            margin-bottom: 20px;
-            box-shadow: 0 2px 8px rgba(0,0,0,0.04);
-            gap: 6px;
-        }
-        @media (max-width: 580px) {
-            .main-menu {
-                flex-direction: column;
-                gap: 4px;
-            }
-        }
-        .menu-tab {
-            flex: 1;
+            padding: 10px 16px;
+            margin-bottom: 18px;
             display: flex;
             align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            flex-wrap: wrap;
+            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);
+        }
+        .top-brand {
+            display: inline-flex;
+            align-items: center;
+            gap: 10px;
+            text-decoration: none;
+            color: var(--primary);
+            font-weight: 800;
+            font-size: 1.05rem;
+            letter-spacing: -0.01em;
+            white-space: nowrap;
+        }
+        .top-crest {
+            height: 36px;
+            width: auto;
+            display: block;
+            object-fit: contain;
+        }
+        .top-nav {
+            display: flex;
+            align-items: center;
+            gap: 4px;
+            flex-wrap: wrap;
+        }
+        .top-nav-link {
+            display: inline-flex;
+            align-items: center;
             justify-content: center;
-            gap: 8px;
-            padding: 12px 14px;
-            border-radius: 10px;
+            min-height: 40px;
+            padding: 6px 13px;
+            border-radius: 9px;
             text-decoration: none;
             color: var(--muted);
             font-weight: 700;
-            font-size: 0.92rem;
-            transition: all 0.15s ease;
-            position: relative;
+            font-size: 0.9rem;
+            transition: background 0.15s, color 0.15s;
+            white-space: nowrap;
         }
-        .menu-tab:hover {
+        .top-nav-link:hover {
             background: #f1f5f9;
             color: var(--text);
         }
-        .menu-tab.active {
+        .top-nav-link.active {
             background: var(--primary);
             color: #ffffff;
-            box-shadow: 0 2px 6px rgba(11, 70, 40, 0.25);
         }
-        .menu-badge {
-            background: rgba(0,0,0,0.08);
-            font-size: 0.72rem;
-            padding: 2px 7px;
-            border-radius: 12px;
-            font-weight: 800;
+        .top-sec-btn {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            min-height: 40px;
+            padding: 6px 13px;
+            border-radius: 9px;
+            background: transparent;
+            border: 1px solid var(--border);
+            color: var(--muted);
+            font-size: 0.84rem;
+            font-weight: 700;
+            cursor: pointer;
+            transition: background 0.15s, color 0.15s, border-color 0.15s;
+            white-space: nowrap;
         }
-        .menu-tab.active .menu-badge {
-            background: rgba(255,255,255,0.25);
-            color: #ffffff;
+        .top-sec-btn:hover {
+            background: #f1f5f9;
+            color: var(--text);
+            border-color: #cbd5e1;
+        }
+        @media (max-width: 720px) {
+            .top-bar { padding: 12px; gap: 10px; }
+            .top-nav { width: 100%; justify-content: flex-start; }
+            .top-nav-link { flex: 1 1 auto; min-height: 44px; font-size: 0.88rem; }
+            .top-sec-btn { min-height: 44px; }
         }
 
-        /* Stats Summary Grid (3 Boxes: NCL Summary, Total Matches, Matches played/remaining) */
+        /* Secretary Banner */
+        .secretary-banner {
+            background: linear-gradient(90deg, #0f172a 0%, #1e293b 100%);
+            color: #f8fafc;
+            border-radius: 12px;
+            padding: 12px 16px;
+            margin-bottom: 16px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            flex-wrap: wrap;
+            border: 1px solid #334155;
+        }
+        .secretary-banner-title {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            font-weight: 700;
+            font-size: 0.9rem;
+        }
+        .secretary-banner-actions {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            flex-wrap: wrap;
+        }
+
+        /* Stats Summary Grid (3 Boxes) */
         .stats-grid {
             display: grid;
             grid-template-columns: 1.8fr 1fr 1fr;
             gap: 12px;
-            margin-bottom: 20px;
+            margin-bottom: 18px;
         }
         @media (max-width: 720px) {
-            .stats-grid {
-                grid-template-columns: 1fr;
-            }
+            .stats-grid { grid-template-columns: 1fr; }
         }
         .stat-card {
             background: var(--card-bg);
@@ -778,11 +3213,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             border-radius: 6px;
             border: 1px solid rgba(187, 247, 208, 0.7);
         }
-        .ncl-val {
-            font-size: 1.25rem;
-            font-weight: 800;
-            line-height: 1.1;
-        }
+        .ncl-val { font-size: 1.25rem; font-weight: 800; line-height: 1.1; }
         .ncl-lbl {
             font-size: 0.65rem;
             font-weight: 700;
@@ -791,12 +3222,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             margin-top: 3px;
             letter-spacing: 0.02em;
         }
-        .stat-value {
-            font-size: 1.55rem;
-            font-weight: 800;
-            color: var(--primary);
-            line-height: 1.1;
-        }
+        .stat-value { font-size: 1.55rem; font-weight: 800; color: var(--primary); line-height: 1.1; }
         .stat-label {
             font-size: 0.74rem;
             text-transform: uppercase;
@@ -805,43 +3231,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             margin-top: 4px;
             letter-spacing: 0.04em;
         }
-        .stat-sub {
-            font-size: 0.74rem;
-            color: var(--muted);
-            margin-top: 4px;
-            font-weight: 600;
-        }
-
-        /* Filter Pills */
-        .filter-tabs {
-            display: flex;
-            align-items: center;
-            gap: 8px;
-            margin-bottom: 14px;
-            overflow-x: auto;
-            padding-bottom: 2px;
-        }
-        .filter-tab {
-            text-decoration: none;
-            padding: 6px 14px;
-            border-radius: 20px;
-            font-size: 0.82rem;
-            font-weight: 700;
-            border: 1px solid var(--border);
-            background: var(--card-bg);
-            color: var(--muted);
-            transition: all 0.15s;
-            white-space: nowrap;
-        }
-        .filter-tab:hover {
-            background: #f1f5f9;
-            color: var(--text);
-        }
-        .filter-tab.active {
-            background: var(--primary);
-            color: white;
-            border-color: var(--primary);
-        }
+        .stat-sub { font-size: 0.74rem; color: var(--muted); margin-top: 4px; font-weight: 600; }
 
         /* Cards */
         .card {
@@ -860,7 +3250,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             padding-bottom: 10px;
             border-bottom: 2px solid var(--primary-light);
             flex-wrap: wrap;
-            gap: 8px;
+            gap: 10px;
         }
         .card-title {
             font-size: 1.15rem;
@@ -902,36 +3292,542 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             font-size: 0.72rem;
             font-weight: 700;
             letter-spacing: 0.02em;
+            white-space: nowrap;
         }
-        .badge-ncl {
-            background: var(--ncl-bg);
-            color: var(--ncl-color);
+        .badge-ncl { background: var(--ncl-bg); color: var(--ncl-color); border: 1px solid #bfdbfe; }
+        .badge-friendly { background: var(--friendly-bg); color: var(--friendly-color); border: 1px solid #fed7aa; }
+        .badge-home { background: #ecfdf5; color: #065f46; border: 1px solid #a7f3d0; }
+        .badge-away { background: #f5f3ff; color: #5b21b6; border: 1px solid #ddd6fe; }
+        .badge-target { background: #fef9c3; color: #854d0e; border: 1px solid #fde047; }
+
+        /* 2027 Calendar Slot State Badges */
+        .state-badge {
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+            padding: 4px 10px;
+            border-radius: 16px;
+            font-size: 0.76rem;
+            font-weight: 800;
+            white-space: nowrap;
+        }
+        .state-available { background: var(--slot-avail-bg); color: var(--slot-avail-text); border: 1px solid var(--slot-avail-border); }
+        .state-pending { background: var(--slot-pend-bg); color: var(--slot-pend-text); border: 1px solid var(--slot-pend-border); }
+        .state-confirmed { background: var(--primary); color: #ffffff; border: 1px solid var(--primary); }
+        .state-blocked { background: var(--slot-block-bg); color: var(--slot-block-text); border: 1px solid var(--slot-block-border); }
+
+        /* 2027 Legend & Filters */
+        .legend-bar {
+            display: grid;
+            grid-template-columns: repeat(4, 1fr);
+            gap: 8px;
+            margin-bottom: 16px;
+        }
+        @media (max-width: 640px) {
+            .legend-bar { grid-template-columns: repeat(2, 1fr); }
+        }
+        .legend-card {
+            border-radius: 10px;
+            padding: 10px 12px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            font-size: 0.8rem;
+            font-weight: 700;
+            text-decoration: none;
+            transition: transform 0.12s;
+        }
+        .legend-card:hover { transform: translateY(-1px); }
+        .legend-count { font-size: 1.2rem; font-weight: 800; }
+
+        .cal-filters {
+            background: #f8faf9;
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 14px;
+            margin-bottom: 18px;
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+        }
+        .filter-row {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            flex-wrap: wrap;
+        }
+        .filter-row-label {
+            font-size: 0.72rem;
+            font-weight: 800;
+            text-transform: uppercase;
+            color: var(--muted);
+            min-width: 78px;
+            letter-spacing: 0.04em;
+        }
+        .filter-tabs {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            flex-wrap: wrap;
+        }
+        .filter-tab {
+            text-decoration: none;
+            padding: 5px 12px;
+            border-radius: 20px;
+            font-size: 0.78rem;
+            font-weight: 700;
+            border: 1px solid var(--border);
+            background: var(--card-bg);
+            color: var(--muted);
+            transition: all 0.15s;
+            white-space: nowrap;
+            cursor: pointer;
+        }
+        .filter-tab:hover { background: #e2e8f0; color: var(--text); }
+        .filter-tab.active {
+            background: var(--primary);
+            color: white;
+            border-color: var(--primary);
+        }
+
+        /* 2027 Schedule Slot Cards */
+        .month-section-header {
+            font-size: 0.96rem;
+            font-weight: 800;
+            color: var(--primary);
+            background: var(--primary-light);
+            padding: 8px 14px;
+            border-radius: 8px;
+            margin: 18px 0 10px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+        }
+        .month-section-header:first-of-type { margin-top: 4px; }
+
+        .slot-card {
+            border: 1px solid var(--border);
+            border-left: 5px solid var(--border);
+            border-radius: 12px;
+            padding: 12px 14px;
+            margin-bottom: 10px;
+            background: #ffffff;
+            transition: box-shadow 0.15s, border-color 0.15s;
+        }
+        .slot-card:hover { box-shadow: 0 3px 10px rgba(0,0,0,0.06); }
+        .slot-card.is-available { border-left-color: #10b981; background: #fcfffd; }
+        .slot-card.is-pending { border-left-color: #f59e0b; background: #fffdf5; }
+        .slot-card.is-confirmed { border-left-color: var(--primary); background: #f7fcf9; }
+        .slot-card.is-blocked { border-left-color: #94a3b8; background: #f8fafc; }
+
+        .slot-main {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            flex-wrap: wrap;
+        }
+        .slot-date-col {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            min-width: 200px;
+        }
+        .slot-day-box {
+            width: 54px;
+            height: 54px;
+            border-radius: 10px;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            border: 1px solid var(--border);
+            background: #f8faf9;
+            flex-shrink: 0;
+        }
+        .slot-day-box.target-day {
+            background: #0b4628;
+            color: #ffffff;
+            border-color: #0b4628;
+        }
+        .slot-day-dow {
+            font-size: 0.68rem;
+            font-weight: 800;
+            text-transform: uppercase;
+            letter-spacing: 0.05em;
+            opacity: 0.85;
+            line-height: 1;
+        }
+        .slot-day-num {
+            font-size: 1.25rem;
+            font-weight: 800;
+            line-height: 1.1;
+            margin-top: 2px;
+        }
+        .slot-info {
+            flex: 1;
+            min-width: 220px;
+        }
+        .slot-headline {
+            font-size: 1rem;
+            font-weight: 800;
+            color: var(--text);
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            flex-wrap: wrap;
+        }
+        .slot-meta {
+            font-size: 0.82rem;
+            color: var(--muted);
+            margin-top: 3px;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            flex-wrap: wrap;
+        }
+        .slot-internal-note {
+            margin-top: 6px;
+            padding: 6px 10px;
+            background: #f1f5f9;
+            border-left: 3px solid #475569;
+            border-radius: 4px;
+            font-size: 0.78rem;
+            color: #334155;
+        }
+        .away-address-row {
+            margin-top: 5px;
+            font-size: 0.84rem;
+            color: var(--text);
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            flex-wrap: wrap;
+        }
+        .maps-link {
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+            color: #1d4ed8;
+            font-weight: 700;
+            text-decoration: none;
+            font-size: 0.82rem;
+            padding: 2px 8px;
+            border-radius: 6px;
+            background: #eff6ff;
             border: 1px solid #bfdbfe;
+            white-space: nowrap;
         }
-        .badge-friendly {
-            background: var(--friendly-bg);
-            color: var(--friendly-color);
-            border: 1px solid #fed7aa;
+        .maps-link:hover {
+            background: #dbeafe;
+            text-decoration: underline;
         }
-        .badge-home {
-            background: #ecfdf5;
-            color: #065f46;
-            border: 1px solid #a7f3d0;
+        /* Match Details Page & Clickable Fixtures */
+        .fixture-item.clickable-fixture {
+            cursor: pointer;
+            transition: border-color 0.15s, box-shadow 0.15s, background 0.15s;
         }
-        .badge-away {
-            background: #f5f3ff;
-            color: #5b21b6;
-            border: 1px solid #ddd6fe;
+        .fixture-item.clickable-fixture:hover {
+            border-color: #86efac;
+            box-shadow: 0 3px 10px rgba(11, 70, 40, 0.08);
+            background: #fafdfb;
         }
+        .fixture-title-link {
+            color: var(--text);
+            text-decoration: none;
+        }
+        .fixture-title-link:hover {
+            color: var(--primary);
+            text-decoration: underline;
+        }
+        .detail-back-link {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            color: var(--primary);
+            font-weight: 700;
+            font-size: 0.9rem;
+            text-decoration: none;
+            margin-bottom: 14px;
+            padding: 6px 12px;
+            background: #ffffff;
+            border: 1px solid var(--border);
+            border-radius: 8px;
+        }
+        .detail-back-link:hover {
+            background: var(--primary-light);
+            border-color: #bbf7d0;
+        }
+        .detail-info-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+            gap: 12px;
+            margin: 14px 0;
+        }
+        .detail-info-item {
+            background: #f8faf9;
+            border: 1px solid var(--border);
+            border-radius: 10px;
+            padding: 12px 14px;
+        }
+        .detail-info-label {
+            font-size: 0.72rem;
+            font-weight: 800;
+            text-transform: uppercase;
+            letter-spacing: 0.04em;
+            color: var(--muted);
+            margin-bottom: 4px;
+        }
+        .detail-info-value {
+            font-size: 0.95rem;
+            font-weight: 700;
+            color: var(--text);
+        }
+        .detail-away-box {
+            background: #eff6ff;
+            border: 1px solid #bfdbfe;
+            border-left: 4px solid #2563eb;
+            border-radius: 10px;
+            padding: 14px 16px;
+            margin: 14px 0;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            flex-wrap: wrap;
+        }
+        .detail-away-address {
+            font-size: 0.96rem;
+            font-weight: 700;
+            color: #1e3a8a;
+            margin-top: 2px;
+        }
+        .btn-maps-primary {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            background: #1d4ed8;
+            color: #ffffff;
+            text-decoration: none;
+            font-weight: 700;
+            font-size: 0.86rem;
+            padding: 9px 14px;
+            border-radius: 8px;
+            white-space: nowrap;
+        }
+        .btn-maps-primary:hover {
+            background: #1e40af;
+        }
+        .h2h-summary-strip {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 10px;
+            padding: 12px 14px;
+            background: #f0fdf4;
+            border: 1px solid #bbf7d0;
+            border-radius: 10px;
+            margin-bottom: 14px;
+            font-size: 0.88rem;
+            color: var(--text);
+            align-items: center;
+        }
+        .h2h-stat-pill {
+            font-weight: 700;
+            padding: 3px 10px;
+            border-radius: 6px;
+            background: #ffffff;
+            border: 1px solid #dcfce7;
+        }
+        .h2h-row {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            flex-wrap: wrap;
+            padding: 12px 14px;
+            border: 1px solid var(--border);
+            border-radius: 10px;
+            background: #ffffff;
+            margin-bottom: 8px;
+        }
+        .h2h-row:last-child { margin-bottom: 0; }
+        .import-mode-tabs {
+            display: flex;
+            gap: 8px;
+            margin-bottom: 14px;
+            flex-wrap: wrap;
+        }
+        .import-mode-btn {
+            background: #ffffff;
+            color: var(--text);
+            border: 1px solid var(--border);
+            padding: 7px 14px;
+            border-radius: 8px;
+            font-weight: 700;
+            font-size: 0.84rem;
+            cursor: pointer;
+        }
+        .import-mode-btn.active {
+            background: var(--primary);
+            color: #ffffff;
+            border-color: var(--primary);
+        }
+        .slot-actions {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            flex-wrap: wrap;
+        }
+
+        /* 2027 Month Calendar Grid */
+        .cal-grid-wrap {
+            overflow-x: auto;
+            margin-bottom: 18px;
+        }
+        .cal-grid {
+            display: grid;
+            grid-template-columns: repeat(7, minmax(100px, 1fr));
+            gap: 6px;
+        }
+        .cal-grid-head {
+            text-align: center;
+            font-size: 0.74rem;
+            font-weight: 800;
+            text-transform: uppercase;
+            color: var(--muted);
+            padding: 6px 4px;
+            background: #f1f5f9;
+            border-radius: 6px;
+        }
+        .cal-grid-head.target-col {
+            background: var(--primary-light);
+            color: var(--primary);
+        }
+        .cal-cell {
+            min-height: 88px;
+            border: 1px solid var(--border);
+            border-radius: 10px;
+            padding: 7px;
+            display: flex;
+            flex-direction: column;
+            justify-content: space-between;
+            background: #ffffff;
+            cursor: default;
+            transition: transform 0.12s, box-shadow 0.12s;
+            position: relative;
+        }
+        .cal-cell.out-season {
+            background: #f8fafc;
+            opacity: 0.35;
+        }
+        .cal-cell.dimmed { opacity: 0.35; }
+        .cal-cell.clickable { cursor: pointer; }
+        .cal-cell.clickable:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 4px 10px rgba(0,0,0,0.08);
+        }
+        .cal-cell.state-available { background: var(--slot-avail-bg); border-color: var(--slot-avail-border); }
+        .cal-cell.state-pending { background: var(--slot-pend-bg); border-color: var(--slot-pend-border); }
+        .cal-cell.state-confirmed { background: #e8f5ed; border-color: var(--primary); border-width: 2px; }
+        .cal-cell.state-blocked { background: #f8fafc; border-color: #e2e8f0; }
+        .cal-cell-top {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            margin-bottom: 4px;
+        }
+        .cal-cell-num { font-size: 0.88rem; font-weight: 800; color: var(--text); }
+        .cal-cell-dot {
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            display: inline-block;
+        }
+        .cal-cell-body {
+            font-size: 0.72rem;
+            font-weight: 700;
+            line-height: 1.25;
+            overflow: hidden;
+            word-break: break-word;
+        }
+        .cal-cell-sub {
+            font-size: 0.66rem;
+            color: var(--muted);
+            margin-top: 2px;
+        }
+
+        /* Pending Requests Review Queue (Secretary Mode) */
+        .pending-queue-card {
+            background: #fffbeb;
+            border: 2px solid #f59e0b;
+            border-radius: 14px;
+            padding: 18px;
+            margin-bottom: 20px;
+        }
+        .pending-req-item {
+            background: #ffffff;
+            border: 1px solid #fde68a;
+            border-radius: 10px;
+            padding: 14px;
+            margin-top: 10px;
+        }
+        .pending-req-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+            gap: 8px;
+            margin: 10px 0;
+            font-size: 0.82rem;
+            background: #f8fafc;
+            padding: 10px;
+            border-radius: 8px;
+        }
+
+        /* Buttons */
+        .btn-action {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            gap: 6px;
+            min-height: 40px;
+            padding: 8px 15px;
+            border-radius: 9px;
+            font-size: 0.88rem;
+            font-weight: 700;
+            text-decoration: none;
+            cursor: pointer;
+            border: none;
+            transition: background 0.15s, transform 0.1s;
+            white-space: nowrap;
+        }
+        .btn-record-score, .btn-primary { background: var(--primary); color: white; }
+        .btn-record-score:hover, .btn-primary:hover { background: var(--primary-hover); }
+        .btn-propose { background: #059669; color: white; }
+        .btn-propose:hover { background: #047857; }
+        .btn-amber { background: #d97706; color: white; }
+        .btn-amber:hover { background: #b45309; }
+        .btn-danger { background: #dc2626; color: white; }
+        .btn-danger:hover { background: #b91c1c; }
+        .btn-view-scorecard, .btn-secondary {
+            background: #f1f5f9;
+            color: var(--text);
+            border: 1px solid var(--border);
+        }
+        .btn-view-scorecard:hover, .btn-secondary:hover { background: #e2e8f0; }
+        .btn-dark {
+            background: rgba(255,255,255,0.14);
+            color: #ffffff;
+            border: 1px solid rgba(255,255,255,0.25);
+        }
+        .btn-dark:hover { background: rgba(255,255,255,0.24); }
 
         /* Outcome Badges */
         .outcome-badge {
             display: inline-flex;
             align-items: center;
             gap: 4px;
-            padding: 4px 12px;
+            padding: 4px 11px;
             border-radius: 20px;
-            font-size: 0.86rem;
+            font-size: 0.82rem;
             font-weight: 800;
             letter-spacing: 0.02em;
         }
@@ -940,25 +3836,16 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         .outcome-draw { background: var(--draw-bg); color: var(--draw-text); border: 1px solid #cbd5e1; }
         .outcome-scheduled { background: var(--scheduled-bg); color: var(--scheduled-text); border: 1px solid #bfdbfe; }
 
-        /* Fixture Cards */
+        /* Existing Fixtures & Match Cards */
         .fixture-item {
             border: 1px solid var(--border);
             border-radius: 12px;
             padding: 14px 16px;
             margin-bottom: 12px;
             background: #ffffff;
-            transition: all 0.15s ease;
         }
-        .fixture-item:hover {
-            box-shadow: 0 3px 8px rgba(0,0,0,0.06);
-            border-color: #cbd5e1;
-        }
-        .fixture-item.fixture-played {
-            border-left: 5px solid #10b981;
-        }
-        .fixture-item.fixture-upcoming {
-            border-left: 5px solid #3b82f6;
-        }
+        .fixture-item.fixture-played { border-left: 5px solid #10b981; }
+        .fixture-item.fixture-upcoming { border-left: 5px solid #3b82f6; }
         .fixture-row {
             display: flex;
             justify-content: space-between;
@@ -966,11 +3853,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             gap: 12px;
             flex-wrap: wrap;
         }
-        .fixture-left {
-            display: flex;
-            flex-direction: column;
-            gap: 4px;
-        }
+        .fixture-left { display: flex; flex-direction: column; gap: 4px; }
         .fixture-date {
             font-size: 0.82rem;
             font-weight: 700;
@@ -978,9 +3861,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             display: flex;
             align-items: center;
             gap: 6px;
+            flex-wrap: wrap;
         }
         .fixture-opp {
-            font-size: 1.15rem;
+            font-size: 1.1rem;
             font-weight: 800;
             color: var(--text);
             display: flex;
@@ -988,12 +3872,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             gap: 8px;
             flex-wrap: wrap;
         }
-        .fixture-right {
-            display: flex;
-            align-items: center;
-            gap: 10px;
-            flex-wrap: wrap;
-        }
+        .fixture-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
         .fixture-details-bar {
             margin-top: 8px;
             padding-top: 8px;
@@ -1007,46 +3886,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             gap: 8px;
         }
 
-        .btn-action {
-            display: inline-flex;
-            align-items: center;
-            gap: 6px;
-            padding: 7px 14px;
-            border-radius: 8px;
-            font-size: 0.82rem;
-            font-weight: 700;
-            text-decoration: none;
-            cursor: pointer;
-            border: none;
-            transition: background 0.15s;
-        }
-        .btn-record-score {
-            background: var(--primary);
-            color: white;
-        }
-        .btn-record-score:hover {
-            background: var(--primary-hover);
-        }
-        .btn-view-scorecard {
-            background: #f1f5f9;
-            color: var(--text);
-            border: 1px solid var(--border);
-        }
-        .btn-view-scorecard:hover {
-            background: #e2e8f0;
-        }
-
-        /* Match Items (Results History) */
         .match-item {
             border: 1px solid var(--border);
             border-radius: 12px;
             padding: 16px;
             margin-bottom: 14px;
             background: #ffffff;
-            transition: box-shadow 0.2s;
-        }
-        .match-item:hover {
-            box-shadow: 0 3px 8px rgba(0,0,0,0.06);
         }
         .match-top {
             display: flex;
@@ -1083,26 +3928,19 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             padding: 8px 12px;
             margin: 10px 0;
             font-size: 0.88rem;
+            flex-wrap: wrap;
+            gap: 6px;
         }
-        .agg-label {
-            font-weight: 600;
-            color: var(--muted);
-        }
-        .agg-score {
-            font-weight: 700;
-            color: var(--text);
-        }
+        .agg-label { font-weight: 600; color: var(--muted); }
+        .agg-score { font-weight: 700; color: var(--text); }
 
-        /* Rinks Grid */
         .rinks-grid {
             display: grid;
             grid-template-columns: repeat(4, 1fr);
             gap: 8px;
             margin-top: 10px;
         }
-        @media (max-width: 500px) {
-            .rinks-grid { grid-template-columns: repeat(2, 1fr); }
-        }
+        @media (max-width: 500px) { .rinks-grid { grid-template-columns: repeat(2, 1fr); } }
         .rink-card {
             background: #fafcfb;
             border: 1px solid var(--border);
@@ -1110,28 +3948,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             border-radius: 8px;
             text-align: center;
         }
-        .rink-card.rink-win {
-            border-color: #86efac;
-            background: #f0fdf4;
-        }
-        .rink-card.rink-loss {
-            border-color: #fecaca;
-            background: #fef2f2;
-        }
-        .rink-num {
-            font-size: 0.72rem;
-            text-transform: uppercase;
-            font-weight: 700;
-            color: var(--muted);
-            margin-bottom: 2px;
-        }
-        .rink-score {
-            font-size: 0.95rem;
-            font-weight: 800;
-            color: var(--text);
-        }
+        .rink-card.rink-win { border-color: #86efac; background: #f0fdf4; }
+        .rink-card.rink-loss { border-color: #fecaca; background: #fef2f2; }
+        .rink-num { font-size: 0.72rem; text-transform: uppercase; font-weight: 700; color: var(--muted); margin-bottom: 2px; }
+        .rink-score { font-size: 0.95rem; font-weight: 800; color: var(--text); }
 
-        /* Delete action */
         .match-actions {
             display: flex;
             justify-content: flex-end;
@@ -1145,16 +3966,14 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             color: #94a3b8;
             font-size: 0.75rem;
             cursor: pointer;
-            padding: 2px 6px;
+            padding: 3px 8px;
             border-radius: 4px;
             display: inline-flex;
             align-items: center;
             gap: 4px;
+            font-weight: 600;
         }
-        .btn-delete-toggle:hover {
-            color: #dc2626;
-            background: #fee2e2;
-        }
+        .btn-delete-toggle:hover { color: #dc2626; background: #fee2e2; }
         .delete-form {
             display: none;
             align-items: center;
@@ -1164,12 +3983,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             padding: 8px;
             border-radius: 6px;
             border: 1px solid #fecaca;
+            flex-wrap: wrap;
         }
-        .delete-form.active {
-            display: flex;
-        }
+        .delete-form.active { display: flex; }
         .delete-pin-input {
-            width: 130px !important;
+            width: 140px !important;
             padding: 6px 8px !important;
             font-size: 0.8rem !important;
             margin-bottom: 0 !important;
@@ -1185,10 +4003,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             font-weight: 700 !important;
         }
 
-        /* Form Styles */
+        /* Forms */
         label {
             display: block;
-            font-size: 0.75rem;
+            font-size: 0.74rem;
             font-weight: 700;
             color: var(--muted);
             margin-bottom: 4px;
@@ -1197,13 +4015,14 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         }
         input, select, textarea {
             width: 100%;
-            padding: 10px 12px;
+            padding: 9px 11px;
             border: 1px solid var(--border);
             border-radius: 8px;
-            font-size: 0.95rem;
+            font-size: 0.92rem;
             background: #ffffff;
             color: var(--text);
-            margin-bottom: 14px;
+            margin-bottom: 12px;
+            font-family: inherit;
             transition: border-color 0.15s, box-shadow 0.15s;
         }
         input:focus, select:focus, textarea:focus {
@@ -1211,33 +4030,21 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             border-color: var(--primary);
             box-shadow: 0 0 0 3px rgba(11, 70, 40, 0.12);
         }
-
         .form-row-2 {
             display: grid;
             grid-template-columns: 1fr 1fr;
             gap: 12px;
         }
-        @media (max-width: 540px) {
-            .form-row-2 { grid-template-columns: 1fr; }
-        }
+        @media (max-width: 540px) { .form-row-2 { grid-template-columns: 1fr; } }
 
-        /* Option Group (Home/Away & Match Type) */
         .option-group {
             display: grid;
             grid-template-columns: 1fr 1fr;
             gap: 8px;
             margin-bottom: 14px;
         }
-        .option-pill {
-            position: relative;
-        }
-        .option-pill input[type="radio"] {
-            position: absolute;
-            opacity: 0;
-            width: 0;
-            height: 0;
-            margin: 0;
-        }
+        .option-pill { position: relative; }
+        .option-pill input[type="radio"] { position: absolute; opacity: 0; width: 0; height: 0; margin: 0; }
         .option-pill label {
             display: flex;
             align-items: center;
@@ -1259,10 +4066,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             background: var(--primary-light);
             border-color: var(--primary);
             color: var(--primary);
-            box-shadow: 0 2px 4px rgba(11, 70, 40, 0.1);
         }
 
-        /* Rink Input Table */
         .rink-entry-header {
             display: grid;
             grid-template-columns: 70px 1fr 20px 1fr;
@@ -1285,27 +4090,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             border-radius: 8px;
             margin-bottom: 8px;
         }
-        .rink-entry-label {
-            font-weight: 700;
-            font-size: 0.85rem;
-            color: var(--primary);
-            text-align: left;
-            padding-left: 4px;
-        }
-        .rink-entry-row input {
-            margin-bottom: 0;
-            text-align: center;
-            font-weight: 700;
-            font-size: 1.05rem;
-            padding: 8px;
-        }
-        .rink-vs {
-            text-align: center;
-            font-weight: 700;
-            color: var(--muted);
-        }
+        .rink-entry-label { font-weight: 700; font-size: 0.85rem; color: var(--primary); text-align: left; padding-left: 4px; }
+        .rink-entry-row input { margin-bottom: 0; text-align: center; font-weight: 700; font-size: 1.05rem; padding: 8px; }
+        .rink-vs { text-align: center; font-weight: 700; color: var(--muted); }
 
-        /* Live Scoring Preview Banner */
         .live-preview {
             background: #f0fdf4;
             border: 1px solid #bbf7d0;
@@ -1319,29 +4107,22 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             flex-wrap: wrap;
             gap: 8px;
         }
-        .live-preview strong {
-            color: var(--primary);
-        }
+        .live-preview strong { color: var(--primary); }
 
         .btn-submit {
             background: var(--primary);
             color: white;
             border: none;
-            padding: 14px 20px;
+            padding: 13px 18px;
             border-radius: 8px;
             font-weight: 700;
             width: 100%;
             cursor: pointer;
-            font-size: 1rem;
-            box-shadow: 0 2px 6px rgba(11, 70, 40, 0.25);
-            transition: background 0.15s, transform 0.1s;
+            font-size: 0.96rem;
+            box-shadow: 0 2px 6px rgba(11, 70, 40, 0.22);
+            transition: background 0.15s;
         }
-        .btn-submit:hover {
-            background: var(--primary-hover);
-        }
-        .btn-submit:active {
-            transform: scale(0.99);
-        }
+        .btn-submit:hover { background: var(--primary-hover); }
 
         .pin-wrapper {
             margin-top: 10px;
@@ -1351,11 +4132,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             border-radius: 8px;
             margin-bottom: 16px;
         }
-        .pin-wrapper label {
-            color: #854d0e;
-        }
+        .pin-wrapper label { color: #854d0e; }
 
-        /* Upload Collapsible Box */
         .upload-section {
             background: #f8faf9;
             border: 2px dashed #94a3b8;
@@ -1364,9 +4142,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             margin-bottom: 20px;
             display: none;
         }
-        .upload-section.active {
-            display: block;
-        }
+        .upload-section.active { display: block; }
         .upload-toggle-btn {
             background: #0284c7;
             color: white;
@@ -1379,11 +4155,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             display: inline-flex;
             align-items: center;
             gap: 6px;
-            transition: background 0.15s;
         }
-        .upload-toggle-btn:hover {
-            background: #0369a1;
-        }
+        .upload-toggle-btn:hover { background: #0369a1; }
         .sample-format-box {
             background: #ffffff;
             border: 1px solid var(--border);
@@ -1396,15 +4169,129 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             line-height: 1.4;
         }
 
+        /* Modals */
+        .modal-backdrop {
+            position: fixed;
+            inset: 0;
+            background: rgba(15, 23, 42, 0.6);
+            backdrop-filter: blur(2px);
+            display: none;
+            align-items: center;
+            justify-content: center;
+            padding: 16px;
+            z-index: 1000;
+            overflow-y: auto;
+        }
+        .modal-backdrop.open { display: flex; }
+        .modal-box {
+            background: #ffffff;
+            border-radius: 16px;
+            width: 100%;
+            max-width: 560px;
+            max-height: 92vh;
+            overflow-y: auto;
+            box-shadow: 0 20px 50px rgba(0,0,0,0.25);
+            border: 1px solid var(--border);
+        }
+        .modal-header {
+            padding: 16px 20px;
+            background: linear-gradient(135deg, #093c22 0%, #15803d 100%);
+            color: #ffffff;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            border-radius: 15px 15px 0 0;
+        }
+        .modal-header h3 { margin: 0; font-size: 1.08rem; font-weight: 800; }
+        .modal-close {
+            background: rgba(255,255,255,0.2);
+            color: #ffffff;
+            border: none;
+            width: 30px;
+            height: 30px;
+            border-radius: 50%;
+            font-size: 1.1rem;
+            cursor: pointer;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            font-weight: 700;
+        }
+        .modal-close:hover { background: rgba(255,255,255,0.35); }
+        .modal-body { padding: 18px 20px 20px; }
+        .modal-date-banner {
+            background: var(--primary-light);
+            border: 1px solid #bbf7d0;
+            color: var(--primary);
+            padding: 10px 14px;
+            border-radius: 10px;
+            font-weight: 800;
+            font-size: 0.95rem;
+            margin-bottom: 14px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            flex-wrap: wrap;
+            gap: 6px;
+        }
+
         .empty-state {
             text-align: center;
             padding: 36px 16px;
             color: var(--muted);
         }
-        .empty-icon {
-            font-size: 2.2rem;
-            margin-bottom: 8px;
+        .empty-icon { font-size: 2.2rem; margin-bottom: 8px; }
+
+        /* Club Fixture Secretaries Directory Table */
+        .sec-table-wrap {
+            overflow-x: auto;
+            border: 1px solid var(--border);
+            border-radius: 10px;
+            background: #ffffff;
         }
+        .sec-table {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 0.85rem;
+        }
+        .sec-table th {
+            text-align: left;
+            padding: 10px 12px;
+            background: #f4f7f5;
+            color: var(--primary);
+            font-weight: 800;
+            font-size: 0.74rem;
+            text-transform: uppercase;
+            letter-spacing: 0.04em;
+            border-bottom: 2px solid var(--border);
+            white-space: nowrap;
+        }
+        .sec-table td {
+            padding: 10px 12px;
+            border-bottom: 1px solid var(--border);
+            vertical-align: middle;
+        }
+        .sec-table tr:last-child td { border-bottom: none; }
+        .sec-table tr:hover td { background: #fbfdfb; }
+        .sec-contact-link {
+            color: var(--primary);
+            text-decoration: none;
+            font-weight: 600;
+        }
+        .sec-contact-link:hover { text-decoration: underline; }
+        .autofill-hint {
+            display: none;
+            font-size: 0.76rem;
+            font-weight: 700;
+            color: #166534;
+            background: #dcfce7;
+            border: 1px solid #86efac;
+            padding: 4px 10px;
+            border-radius: 8px;
+            margin-top: -6px;
+            margin-bottom: 10px;
+        }
+        .autofill-hint.visible { display: block; }
 
         footer {
             text-align: center;
@@ -1412,49 +4299,59 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             font-size: 0.8rem;
             color: var(--muted);
         }
-        footer a {
-            color: var(--primary);
-            text-decoration: none;
-            font-weight: 600;
-        }
+        footer a { color: var(--primary); text-decoration: none; font-weight: 600; }
     </style>
 </head>
 <body>
 <div class="container">
 
-    <!-- Northwick Bowling Club Official Crest & Branding Header -->
-    <header class="club-header">
-        <div class="club-crest-container">
-            <img src="/static/club_crest.png" alt="Northwick Bowling Club Crest" class="club-crest-img">
-        </div>
-        <h1>Northwick Bowling Club</h1>
-        <p class="club-tagline">Official Match Score Tracker, Fixtures & League Standings</p>
-        <a href="https://northwickbowlingclub.uk/" target="_blank" rel="noopener noreferrer" class="club-link">
-            🌐 northwickbowlingclub.uk
+    <!-- Minimal Top Navigation Bar -->
+    <header class="top-bar">
+        <a href="/?view=calendar" class="top-brand">
+            <img src="/static/club_crest.png" alt="Northwick Bowling Club" class="top-crest">
+            <span>Northwick Bowling Club</span>
         </a>
+        <nav class="top-nav" aria-label="Main navigation">
+            <a href="/?view=calendar" class="top-nav-link {% if active_view == 'calendar' %}active{% endif %}">2027 Calendar</a>
+            <a href="/?view=fixtures" class="top-nav-link {% if active_view in ('fixtures', 'fixture_detail') %}active{% endif %}">Fixtures</a>
+            <a href="/?view=results" class="top-nav-link {% if active_view == 'results' %}active{% endif %}">Results</a>
+            <a href="/?view=record" class="top-nav-link {% if active_view == 'record' %}active{% endif %}">Record Score</a>
+            {% if is_secretary %}
+            <a href="/?view=secretaries" class="top-nav-link {% if active_view == 'secretaries' %}active{% endif %}">Secretaries</a>
+            {% endif %}
+        </nav>
+        {% if not is_secretary %}
+            <button type="button" class="top-sec-btn" onclick="openModal('secretaryAuthModal')">Secretary Login</button>
+        {% endif %}
     </header>
 
-    <!-- Main Navigation Menu -->
-    <nav class="main-menu">
-        <a href="/?view=fixtures" class="menu-tab {% if active_view == 'fixtures' %}active{% endif %}">
-            <span>📅</span>
-            <span>Fixtures</span>
-            {% if fixture_counts and fixture_counts.total > 0 %}
-                <span class="menu-badge">{{ fixture_counts.upcoming }} up</span>
+    <!-- Secretary Mode Active Bar -->
+    {% if is_secretary %}
+    <div class="secretary-banner">
+        <div class="secretary-banner-title">
+            <span>Secretary Mode</span>
+            {% if cal_data.counts.pending > 0 %}
+                <span class="badge" style="background:#f59e0b; color:#fff;">{{ cal_data.counts.pending }} Pending</span>
             {% endif %}
-        </a>
-        <a href="/?view=results" class="menu-tab {% if active_view == 'results' %}active{% endif %}">
-            <span>🏆</span>
-            <span>Results History</span>
-            {% if stats and stats.played > 0 %}
-                <span class="menu-badge">{{ stats.played }}</span>
+        </div>
+        <div class="secretary-banner-actions">
+            {% if active_view == 'calendar' %}
+                {% if cal_dow == 'all_days' %}
+                    <a href="/?view=calendar&dow=target" class="btn-action btn-dark">Match Days Only</a>
+                {% else %}
+                    <a href="/?view=calendar&dow=all_days" class="btn-action btn-dark">Show All Days</a>
+                {% endif %}
             {% endif %}
-        </a>
-        <a href="/?view=record" class="menu-tab {% if active_view == 'record' %}active{% endif %}">
-            <span>📝</span>
-            <span>Record New Match Score</span>
-        </a>
-    </nav>
+            <a href="/?view=secretaries" class="btn-action btn-dark">Secretaries</a>
+            <button type="button" class="btn-action btn-dark" onclick="openModal('summaryModal')">Fixture Summary</button>
+            <a href="/calendar/export.ics" class="btn-action btn-dark">Download .ics</a>
+            <form method="POST" action="/secretary/logout" style="margin:0;">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <button type="submit" class="btn-action btn-danger">Sign Out</button>
+            </form>
+        </div>
+    </div>
+    {% endif %}
 
     <!-- Flash Notifications -->
     {% with messages = get_flashed_messages(with_categories=true) %}
@@ -1468,9 +4365,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       {% endif %}
     {% endwith %}
 
-    <!-- Season Overview Statistics (3 Summary Boxes) -->
+    <!-- Season Overview Statistics (Shown on Score Tracker Views) -->
+    {% if active_view in ('fixtures', 'results', 'record') %}
     <div class="stats-grid">
-        <!-- 1. NCL Summary: #matches, Points, Shots for, shots against -->
         <div class="stat-card stat-card-ncl">
             <div class="stat-card-title">🏆 NCL Summary</div>
             <div class="ncl-summary-grid">
@@ -1493,7 +4390,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             </div>
         </div>
 
-        <!-- 2. Total Matches -->
         <div class="stat-card">
             <div class="stat-value">{{ season_counts.total }}</div>
             <div class="stat-label">Total Matches</div>
@@ -1502,7 +4398,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             </div>
         </div>
 
-        <!-- 3. NCL Matches played/remaining -->
         <div class="stat-card">
             <div class="stat-value">
                 <span style="color: var(--primary);">{{ season_counts.ncl_played }}</span>
@@ -1515,64 +4410,493 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             </div>
         </div>
     </div>
+    {% endif %}
+
+    <!-- ====================================================== -->
+    <!-- VIEW 0: 2027 SEASON CALENDAR & VISITING CLUB REQUESTS  -->
+    <!-- ====================================================== -->
+    {% if active_view == 'calendar' %}
+
+        <!-- Secretary Pending Requests Review Queue -->
+        {% if is_secretary and cal_data.pending_requests %}
+        <div class="pending-queue-card">
+            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+                <h2 style="margin:0; font-size:1.05rem; color:#92400e;">⏳ Pending Fixture Requests Awaiting Approval ({{ cal_data.pending_requests|length }})</h2>
+                <span style="font-size:0.78rem; color:#92400e; font-weight:600;">Only visible in Secretary Mode</span>
+            </div>
+
+            {% for req in cal_data.pending_requests %}
+            <div class="pending-req-item">
+                <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:10px; flex-wrap:wrap;">
+                    <div>
+                        <div style="font-size:1.02rem; font-weight:800; color:var(--text);">
+                            {{ req.visiting_club }} &mdash; <span style="color:var(--primary);">{{ req.pretty_date }}</span>{% if req.proposed_time %} <span style="color:#92400e;">&bull; 🕒 {{ req.proposed_time }}</span>{% endif %}
+                        </div>
+                        <div style="font-size:0.8rem; color:var(--muted);">
+                            Submitted: {{ req.created_at }} &bull; Venue Preference: <strong>{{ req.preferred_venue }}</strong>
+                        </div>
+                    </div>
+                    <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                        <button type="button" class="btn-action btn-primary"
+                            data-req-id="{{ req.id }}"
+                            data-slot-date="{{ req.slot_date }}"
+                            data-pretty-date="{{ req.pretty_date }}"
+                            data-club="{{ req.visiting_club }}"
+                            data-contact="{{ req.contact_name }}"
+                            data-email="{{ req.contact_email }}"
+                            data-phone="{{ req.contact_phone }}"
+                            data-venue="{{ req.preferred_venue }}"
+                            data-address="{{ req.display_address }}"
+                            data-format="{{ req.format_rinks }}"
+                            data-time="{{ req.proposed_time }}"
+                            data-notes="{{ req.notes }}"
+                            onclick="openApproveModal(this)">
+                            ✅ Review &amp; Approve
+                        </button>
+                        <button type="button" class="btn-action btn-danger"
+                            data-req-id="{{ req.id }}"
+                            data-pretty-date="{{ req.pretty_date }}"
+                            data-club="{{ req.visiting_club }}"
+                            onclick="openDeclineModal(this)">
+                            ✕ Decline
+                        </button>
+                    </div>
+                </div>
+
+                <div class="pending-req-grid">
+                    <div><strong>Contact:</strong> {{ req.contact_name }}</div>
+                    <div><strong>Email:</strong> {{ req.contact_email }}</div>
+                    <div><strong>Phone:</strong> {{ req.contact_phone or 'Not provided' }}</div>
+                    <div><strong>Competition:</strong> {{ req.format_rinks }}</div>
+                    <div><strong>Proposed Time:</strong> {{ req.proposed_time or 'TBC' }}</div>
+                    <div><strong>Preferred Venue:</strong> {{ req.preferred_venue }}</div>
+                    {% if req.preferred_venue == 'Away' and req.display_address %}
+                    <div style="grid-column: 1 / -1;">
+                        <strong>Away Address:</strong> {{ req.display_address }}
+                        <a href="{{ req.maps_url }}" target="_blank" rel="noopener noreferrer" class="maps-link" style="margin-left:6px;">📍 Google Maps</a>
+                    </div>
+                    {% endif %}
+                </div>
+                {% if req.notes %}
+                <div style="font-size:0.82rem; color:#334155; background:#fefce8; padding:8px 10px; border-radius:6px; border:1px solid #fef08a;">
+                    <strong>Visiting Secretary Notes:</strong> {{ req.notes }}
+                </div>
+                {% endif %}
+            </div>
+            {% endfor %}
+        </div>
+        {% endif %}
+
+        <div class="card">
+            <div style="margin-bottom: 14px;">
+                <h1 class="card-title" style="font-size: 1.3rem;">2027 Fixture Dates</h1>
+                <p style="margin: 4px 0 0; font-size: 0.92rem; color: var(--muted);">
+                    Choose an available date below to request a match.
+                </p>
+            </div>
+
+            <!-- LAYOUT A: SCHEDULE LIST VIEW -->
+            {% if cal_layout == 'list' %}
+                {% if cal_data.filtered_total == 0 %}
+                    <div class="empty-state">
+                        <div style="font-weight:700; color:var(--text);">No 2027 dates found</div>
+                        <div style="font-size:0.86rem; margin-top:6px;">
+                            <a href="/?view=calendar" style="color:var(--primary); font-weight:700;">Show 2027 dates</a>
+                        </div>
+                    </div>
+                {% else %}
+                    {% for mgroup in cal_data.months_grouped %}
+                        {% if mgroup.slots %}
+                        <div class="month-section-header">
+                            <span>{{ mgroup.month_name }}</span>
+                        </div>
+
+                        {% for s in mgroup.slots %}
+                        <div class="slot-card {% if s.state == 'Available' %}is-available{% elif s.state == 'Pending Request' %}is-pending{% elif s.state == 'Confirmed' %}is-confirmed{% else %}is-blocked{% endif %}">
+                            <div class="slot-main">
+                                <div class="slot-date-col">
+                                    <div class="slot-day-box {% if s.is_target_day %}target-day{% endif %}">
+                                        <span class="slot-day-dow">{{ s.day_of_week }}</span>
+                                        <span class="slot-day-num">{{ s.day_num }}</span>
+                                    </div>
+                                    <div class="slot-info">
+                                        <div class="slot-headline">
+                                            {% if s.state == 'Available' %}
+                                                <span>{{ s.pretty_date }}</span>
+                                                <span class="state-badge state-available">Available</span>
+                                                {% if s.venue_preference and s.venue_preference != 'Either' %}
+                                                    <span class="badge {% if 'Home' in s.venue_preference %}badge-home{% else %}badge-away{% endif %}">{{ s.venue_preference }}</span>
+                                                {% endif %}
+                                            {% elif s.state == 'Pending Request' %}
+                                                <span>{% if s.req_club %}{{ s.req_club }}{% elif s.opponent %}{{ s.opponent }}{% else %}Fixture Request{% endif %}</span>
+                                                <span class="state-badge state-pending">Pending Request</span>
+                                            {% elif s.state == 'Confirmed' %}
+                                                <span>vs {{ s.opponent or 'TBC' }}</span>
+                                                <span class="state-badge state-confirmed">Confirmed</span>
+                                                {% if s.venue == 'Home' %}
+                                                    <span class="badge badge-home">Home</span>
+                                                {% elif s.venue == 'Away' %}
+                                                    <span class="badge badge-away">Away</span>
+                                                {% endif %}
+                                            {% else %}
+                                                <span>{{ s.event_title or 'Unavailable' }}</span>
+                                                <span class="state-badge state-blocked">Unavailable</span>
+                                            {% endif %}
+                                        </div>
+
+                                        {% if s.state != 'Available' or s.public_notes %}
+                                        <div class="slot-meta">
+                                            {% if s.state == 'Available' %}
+                                                <span>{{ s.public_notes }}</span>
+                                            {% elif s.state == 'Pending Request' %}
+                                                {% set pend_time = s.req_time or s.start_time %}
+                                                <span><strong>{{ s.pretty_date }}</strong>{% if pend_time %} &bull; <strong>{{ pend_time }}</strong>{% endif %}</span>
+                                                {% if is_secretary and s.req_contact %}
+                                                    <span>&bull; {{ s.req_contact }} ({{ s.req_venue }} &bull; {{ s.req_format }})</span>
+                                                {% endif %}
+                                                {% if s.public_notes %}<span>&bull; {{ s.public_notes }}</span>{% endif %}
+                                            {% elif s.state == 'Confirmed' %}
+                                                <span><strong>{{ s.pretty_date }}</strong></span>
+                                                {% if s.start_time %}<span>&bull; {{ s.start_time }}</span>{% endif %}
+                                                {% if s.format_rinks %}<span>&bull; {{ s.format_rinks }}</span>{% endif %}
+                                                {% if s.public_notes %}<span>&bull; {{ s.public_notes }}</span>{% endif %}
+                                            {% else %}
+                                                <span><strong>{{ s.pretty_date }}</strong></span>
+                                                {% if s.start_time %}<span>&bull; {{ s.start_time }}</span>{% endif %}
+                                                {% if s.public_notes %}<span>&bull; {{ s.public_notes }}</span>{% endif %}
+                                            {% endif %}
+                                        </div>
+                                        {% endif %}
+
+                                        {% if s.display_address %}
+                                        <div class="away-address-row">
+                                            <span>📍 {{ s.display_address }}</span>
+                                            <a href="{{ s.maps_url }}" target="_blank" rel="noopener noreferrer" class="maps-link">Open in Google Maps</a>
+                                        </div>
+                                        {% endif %}
+
+                                        {% if is_secretary and s.internal_notes %}
+                                        <div class="slot-internal-note">
+                                            <strong>Secretary Note:</strong> {{ s.internal_notes }}
+                                        </div>
+                                        {% endif %}
+                                    </div>
+                                </div>
+
+                                <div class="slot-actions">
+                                    {% if s.state == 'Available' %}
+                                        <button type="button" class="btn-action btn-propose"
+                                            data-slot-date="{{ s.slot_date }}"
+                                            data-pretty-date="{{ s.pretty_date }}"
+                                            data-venue-pref="{{ s.venue_preference }}"
+                                            onclick="openRequestModal(this)">
+                                            Propose Fixture
+                                        </button>
+                                    {% elif s.state == 'Confirmed' %}
+                                        {% if s.is_played %}
+                                            <span class="outcome-badge {{ s.match_result_class }}">
+                                                {{ s.match_result }} &bull; {{ s.hp_disp }}-{{ s.ap_disp }}
+                                            </span>
+                                            <a href="/?view=results" class="btn-action btn-view-scorecard">Scorecard</a>
+                                        {% else %}
+                                            <a href="/?view=record&date={{ s.slot_date }}&opponent={{ s.opponent|urlencode }}&venue={{ s.venue or 'Home' }}&type={{ s.match_type or 'Friendly' }}&fixture_id={{ s.fixture_id or '' }}&calendar_date={{ s.slot_date }}"
+                                               class="btn-action btn-record-score">
+                                                Record Score
+                                            </a>
+                                        {% endif %}
+                                    {% elif s.state == 'Pending Request' and is_secretary and s.req_id %}
+                                        <button type="button" class="btn-action btn-amber"
+                                            data-req-id="{{ s.req_id }}"
+                                            data-slot-date="{{ s.slot_date }}"
+                                            data-pretty-date="{{ s.pretty_date }}"
+                                            data-club="{{ s.req_club }}"
+                                            data-contact="{{ s.req_contact }}"
+                                            data-email="{{ s.req_email }}"
+                                            data-phone="{{ s.req_phone }}"
+                                            data-venue="{{ s.req_venue }}"
+                                            data-address="{{ s.display_address }}"
+                                            data-format="{{ s.req_format }}"
+                                            data-time="{{ s.req_time }}"
+                                            data-notes="{{ s.req_notes }}"
+                                            onclick="openApproveModal(this)">
+                                            Review Request
+                                        </button>
+                                    {% endif %}
+
+                                    {% if is_secretary %}
+                                        <button type="button" class="btn-action btn-secondary"
+                                            data-slot-date="{{ s.slot_date }}"
+                                            data-pretty-date="{{ s.pretty_date }}"
+                                            data-state="{{ s.state }}"
+                                            data-venue-pref="{{ s.venue_preference }}"
+                                            data-opponent="{{ s.opponent }}"
+                                            data-venue="{{ s.venue }}"
+                                            data-address="{{ s.venue_address or s.display_address }}"
+                                            data-match-type="{{ s.match_type }}"
+                                            data-format="{{ s.format_rinks }}"
+                                            data-time="{{ s.start_time }}"
+                                            data-event-title="{{ s.event_title }}"
+                                            data-public-notes="{{ s.public_notes }}"
+                                            data-internal-notes="{{ s.internal_notes }}"
+                                            onclick="openEditSlotModal(this)">
+                                            Edit
+                                        </button>
+                                    {% endif %}
+                                </div>
+                            </div>
+                        </div>
+                        {% endfor %}
+                        {% endif %}
+                    {% endfor %}
+                {% endif %}
+
+            <!-- LAYOUT B: MONTHLY CALENDAR GRID VIEW -->
+            {% else %}
+                {% for mg in cal_data.month_grids %}
+                <div class="month-section-header">
+                    <span>{{ mg.month_name }}</span>
+                    <span style="font-size:0.75rem;">Click Available dates to request{% if is_secretary %} (or any date to edit){% endif %}</span>
+                </div>
+                <div class="cal-grid-wrap">
+                    <div class="cal-grid">
+                        <div class="cal-grid-head">Mon</div>
+                        <div class="cal-grid-head target-col">★ Tue</div>
+                        <div class="cal-grid-head">Wed</div>
+                        <div class="cal-grid-head target-col">★ Thu</div>
+                        <div class="cal-grid-head">Fri</div>
+                        <div class="cal-grid-head">Sat</div>
+                        <div class="cal-grid-head target-col">★ Sun</div>
+
+                        {% for week in mg.weeks %}
+                            {% for cell in week %}
+                                {% set s = cell.slot %}
+                                {% if not cell.in_season or not cell.in_month %}
+                                    <div class="cal-cell out-season">
+                                        <div class="cal-cell-top"><span class="cal-cell-num">{{ cell.day_num }}</span></div>
+                                    </div>
+                                {% else %}
+                                    {% set st_cls = 'state-available' if s.state == 'Available' else ('state-pending' if s.state == 'Pending Request' else ('state-confirmed' if s.state == 'Confirmed' else 'state-blocked')) %}
+                                    {% set can_click = is_secretary or (s.state == 'Available') %}
+                                    <div class="cal-cell {{ st_cls }} {% if cell.dimmed %}dimmed{% endif %} {% if can_click %}clickable{% endif %}"
+                                        {% if is_secretary %}
+                                            data-slot-date="{{ s.slot_date }}"
+                                            data-pretty-date="{{ s.pretty_date }}"
+                                            data-state="{{ s.state }}"
+                                            data-venue-pref="{{ s.venue_preference }}"
+                                            data-opponent="{{ s.opponent }}"
+                                            data-venue="{{ s.venue }}"
+                                            data-address="{{ s.venue_address or s.display_address }}"
+                                            data-match-type="{{ s.match_type }}"
+                                            data-format="{{ s.format_rinks }}"
+                                            data-time="{{ s.start_time }}"
+                                            data-event-title="{{ s.event_title }}"
+                                            data-public-notes="{{ s.public_notes }}"
+                                            data-internal-notes="{{ s.internal_notes }}"
+                                            onclick="openEditSlotModal(this)"
+                                        {% elif s.state == 'Available' %}
+                                            data-slot-date="{{ s.slot_date }}"
+                                            data-pretty-date="{{ s.pretty_date }}"
+                                            data-venue-pref="{{ s.venue_preference }}"
+                                            onclick="openRequestModal(this)"
+                                        {% endif %}>
+                                        <div class="cal-cell-top">
+                                            <span class="cal-cell-num">{{ cell.day_num }}</span>
+                                            {% if s.is_target_day %}
+                                                <span style="font-size:0.65rem; font-weight:800; color:var(--primary);">★</span>
+                                            {% endif %}
+                                        </div>
+                                        <div class="cal-cell-body">
+                                            {% if s.state == 'Available' %}
+                                                <span style="color:var(--slot-avail-text);">Available</span>
+                                                {% if s.venue_preference and s.venue_preference != 'Either' %}
+                                                    <div class="cal-cell-sub">{{ s.venue_preference }}</div>
+                                                {% endif %}
+                                            {% elif s.state == 'Pending Request' %}
+                                                {% set pend_club = s.req_club or s.opponent %}
+                                                {% set pend_time = s.req_time or s.start_time %}
+                                                <span style="color:var(--slot-pend-text);">{% if pend_club %}{{ pend_club }}{% else %}Pending{% endif %}</span>
+                                                <div class="cal-cell-sub">{{ s.short_date }}{% if pend_time %} &bull; {{ pend_time }}{% endif %}</div>
+                                            {% elif s.state == 'Confirmed' %}
+                                                <span style="color:var(--primary);">vs {{ s.opponent }}</span>
+                                                <div class="cal-cell-sub">{{ s.venue }} {{ s.start_time }}</div>
+                                            {% else %}
+                                                <span style="color:var(--muted); font-weight:600;">{{ s.event_title or 'Blocked' }}</span>
+                                            {% endif %}
+                                        </div>
+                                    </div>
+                                {% endif %}
+                            {% endfor %}
+                        {% endfor %}
+                    </div>
+                </div>
+                {% endfor %}
+            {% endif %}
+        </div>
+    {% endif %}
 
     <!-- ========================================== -->
-    <!-- VIEW 1: FIXTURES (+ WON/LOST FOR PLAYED) -->
+    <!-- VIEW 1: FIXTURES (+ WON/LOST FOR PLAYED)   -->
     <!-- ========================================== -->
     {% if active_view == 'fixtures' %}
     <div class="card">
         <div class="card-header">
-            <h2 class="card-title">📅 Season Fixtures</h2>
-            <div style="display: flex; gap: 8px;">
+            <h2 class="card-title">Season Fixtures</h2>
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                <button type="button" class="upload-toggle-btn" style="background:var(--primary);" onclick="toggleTeamAddressesBox()">
+                    📍 Team Addresses
+                </button>
                 <button type="button" class="upload-toggle-btn" onclick="toggleUploadBox()">
-                    📤 Upload Fixtures...
+                    Upload Fixtures
                 </button>
             </div>
         </div>
 
-        <!-- Upload Fixtures Collapsible Form -->
+        <div id="teamAddressesBox" class="upload-section {% if open_addresses %}active{% endif %}">
+            <h3 style="margin-top:0; font-size:1rem; color:var(--primary); display:flex; align-items:center; gap:6px;">
+                <span>📍</span> Team Ground Addresses
+            </h3>
+            <p style="font-size:0.84rem; color:var(--muted); margin:0 0 12px;">
+                Save a team's ground address once and it will automatically appear with a Google Maps link on every away match against them.
+            </p>
+
+            <div class="import-mode-tabs">
+                <button type="button" id="tabAddrSingle" class="import-mode-btn active" onclick="switchAddressTab('single')">Add / Edit Team Address</button>
+                <button type="button" id="tabAddrBulk" class="import-mode-btn" onclick="switchAddressTab('bulk')">Upload / Paste Multiple</button>
+            </div>
+
+            <form id="addrSingleForm" method="POST" action="/clubs/address/save">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="next_url" value="/?view=fixtures&addresses=1">
+
+                <div class="form-grid-2">
+                    <div>
+                        <label for="teamAddrClub">Team / Club Name</label>
+                        <input type="text" id="teamAddrClub" name="club_name" list="knownClubsList" placeholder="e.g. Broadway" required maxlength="120">
+                    </div>
+                    <div>
+                        <label for="teamAddrValue">Ground Address</label>
+                        <input type="text" id="teamAddrValue" name="address" placeholder="Street, Village/Town, Postcode" maxlength="300">
+                    </div>
+                </div>
+
+                {% if not is_secretary %}
+                <div class="pin-wrapper" style="margin-top:0; margin-bottom:12px;">
+                    <label for="teamAddrPin">Club PIN / Secretary Passcode</label>
+                    <input type="password" id="teamAddrPin" name="pin" placeholder="Enter PIN to save address" required style="margin-bottom:0;">
+                </div>
+                {% endif %}
+
+                <div style="display:flex; gap:10px; align-items:center; margin-bottom:16px;">
+                    <button type="submit" class="btn-submit" style="padding:10px 16px; font-size:0.9rem;">💾 Save Team Address</button>
+                    <button type="button" class="btn-delete-toggle" onclick="toggleTeamAddressesBox()">Close</button>
+                </div>
+            </form>
+
+            <form id="addrBulkForm" method="POST" action="/clubs/address/import" enctype="multipart/form-data" style="display:none; margin-bottom:16px;">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="next_url" value="/?view=fixtures&addresses=1">
+
+                <div class="sample-format-box">
+                    <strong>Format:</strong> Team Name, Full Ground Address<br>
+                    <em>Example:</em><br>
+                    Broadway, Club Lane, Village, Postcode<br>
+                    Overbury, Park Road, Town, Postcode
+                </div>
+
+                <label for="addrFileInput">Select CSV / TXT File</label>
+                <input type="file" id="addrFileInput" name="addresses_file" accept=".csv,.txt" style="margin-bottom:10px;">
+
+                <label for="addrTextInput">Or Paste Team Address Lines</label>
+                <textarea id="addrTextInput" name="addresses_text" rows="4" placeholder="Broadway, Club Lane, Village, Postcode"></textarea>
+
+                {% if not is_secretary %}
+                <div class="pin-wrapper" style="margin-top:0; margin-bottom:12px;">
+                    <label for="addrBulkPin">Club PIN / Secretary Passcode</label>
+                    <input type="password" id="addrBulkPin" name="pin" placeholder="Enter PIN to import addresses" required style="margin-bottom:0;">
+                </div>
+                {% endif %}
+
+                <div style="display:flex; gap:10px; align-items:center;">
+                    <button type="submit" class="btn-submit" style="padding:10px 16px; font-size:0.9rem;">📥 Import Team Addresses</button>
+                    <button type="button" class="btn-delete-toggle" onclick="toggleTeamAddressesBox()">Close</button>
+                </div>
+            </form>
+
+            {% if club_addresses %}
+            <div style="border-top:1px dashed var(--border); padding-top:12px;">
+                <div style="font-size:0.8rem; font-weight:800; text-transform:uppercase; color:var(--muted); margin-bottom:8px;">
+                    Saved Team Addresses
+                </div>
+                {% for ca in club_addresses %}
+                <div class="h2h-row" style="padding:9px 12px;">
+                    <div>
+                        <div style="font-weight:700; font-size:0.92rem; color:var(--text);">{{ ca.club_name }}</div>
+                        {% if ca.address %}
+                            <div class="away-address-row" style="margin-top:2px;">
+                                <span>📍 {{ ca.address }}</span>
+                                <a href="{{ ca.maps_url }}" target="_blank" rel="noopener noreferrer" class="maps-link">Open in Google Maps</a>
+                            </div>
+                        {% else %}
+                            <div style="font-size:0.82rem; color:var(--muted); margin-top:2px;">No address saved yet</div>
+                        {% endif %}
+                    </div>
+                    <button type="button" class="btn-action btn-view-scorecard"
+                            data-club="{{ ca.club_name }}"
+                            data-address="{{ ca.address }}"
+                            onclick="editTeamAddress(this)">
+                        {% if ca.address %}Edit{% else %}Add Address{% endif %}
+                    </button>
+                </div>
+                {% endfor %}
+            </div>
+            {% endif %}
+        </div>
+
         <div id="uploadBox" class="upload-section">
             <h3 style="margin-top: 0; font-size: 1rem; color: #0369a1; display: flex; align-items: center; gap: 6px;">
                 <span>📤</span> Upload / Import Season Fixtures
             </h3>
             <p style="font-size: 0.82rem; color: var(--muted); margin-bottom: 6px;">
-                Upload a <strong>.CSV</strong> or <strong>.TXT</strong> file, or paste fixture lines below.
+                Upload a <strong>.CSV</strong> or <strong>.TXT</strong> file, or paste fixture lines below. Fixtures inside 29 Apr – 27 Aug 2027 also sync onto the 2027 Calendar.
             </p>
             <div class="sample-format-box">
-                <strong>Format:</strong> Date, Opponent, Venue (Home/Away), Match Type (NCL/Friendly)<br>
+                <strong>Format:</strong> Date, Opponent, Venue (Home/Away), Match Type (NCL/Friendly), Away Address (optional)<br>
                 <em>Example:</em><br>
-                2026-05-14, Overbury, Home, NCL<br>
-                2026-05-21, Broadway, Away, NCL<br>
-                2026-05-28, Littleton BC, Home, Friendly<br>
-                2026-06-04, Chipping Campden, Away, NCL
+                2027-05-13, Overbury, Home, NCL<br>
+                2027-05-20, Broadway, Away, NCL, Club Lane, Village, Postcode<br>
+                2027-05-27, Chipping Campden, Home, Friendly
             </div>
 
             <form method="POST" action="/upload_fixtures" enctype="multipart/form-data">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <label for="fixtures_file">Select Fixture File (.csv, .txt)</label>
                 <input type="file" id="fixtures_file" name="fixtures_file" accept=".csv,.txt" style="margin-bottom: 10px;">
 
                 <label for="fixtures_text">Or Paste Fixture Lines</label>
-                <textarea id="fixtures_text" name="fixtures_text" rows="5" placeholder="2026-05-14, Overbury, Home, NCL&#10;2026-05-21, Broadway, Away, NCL"></textarea>
+                <textarea id="fixtures_text" name="fixtures_text" rows="5" placeholder="2027-05-13, Overbury, Home, NCL&#10;2027-05-20, Broadway, Away, NCL"></textarea>
 
+                {% if not is_secretary %}
                 <div class="pin-wrapper" style="margin-top: 0; margin-bottom: 12px;">
-                    <label for="upload_pin">Club Security PIN (Default: 1234)</label>
-                    <input type="password" id="upload_pin" name="pin" placeholder="Enter PIN to import" inputmode="numeric" required style="margin-bottom: 0;">
+                    <label for="upload_pin">Club Security PIN / Secretary Passcode</label>
+                    <input type="password" id="upload_pin" name="pin" placeholder="Enter PIN to import" required style="margin-bottom: 0;">
                 </div>
+                {% endif %}
 
                 <div style="display: flex; gap: 10px; align-items: center;">
                     <button type="submit" class="btn-submit" style="padding: 10px 16px; font-size: 0.9rem;">
                         📥 Import Fixtures
                     </button>
-                    <button type="button" class="btn-delete-toggle" onclick="toggleUploadBox()">
-                        Cancel
-                    </button>
+                    <button type="button" class="btn-delete-toggle" onclick="toggleUploadBox()">Cancel</button>
                 </div>
             </form>
 
             {% if fixtures %}
             <div style="margin-top: 14px; padding-top: 10px; border-top: 1px dashed var(--border); display: flex; justify-content: flex-end;">
-                <form method="POST" action="/clear_fixtures" onsubmit="return confirm('Are you sure you want to clear all fixtures?');" style="display: flex; align-items: center; gap: 6px;">
-                    <input type="password" name="pin" class="delete-pin-input" placeholder="PIN to clear all" required>
+                <form method="POST" action="/clear_fixtures" style="display: flex; align-items: center; gap: 6px;">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    {% if not is_secretary %}
+                        <input type="password" name="pin" class="delete-pin-input" placeholder="PIN to clear all" required>
+                    {% endif %}
                     <button type="submit" class="btn-delete-confirm">Clear All Fixtures</button>
                 </form>
             </div>
@@ -1582,28 +4906,34 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         {% if not fixtures %}
             <div class="empty-state">
                 <div class="empty-icon">📅</div>
-                <div style="font-weight: 600; font-size: 1rem; color: var(--text);">No fixtures uploaded yet</div>
+                <div style="font-weight: 600; font-size: 1rem; color: var(--text);">No fixtures recorded yet</div>
                 <div style="font-size: 0.84rem; margin-top: 4px; margin-bottom: 16px;">
-                    Click the button below to upload a CSV file or paste Northwick's upcoming schedule.
+                    Confirm dates on the 2027 Season Calendar or upload a CSV fixture list.
                 </div>
-                <button type="button" class="upload-toggle-btn" onclick="toggleUploadBox()">
-                    📤 Upload Fixtures Now
-                </button>
+                <div style="display:flex; justify-content:center; gap:10px; flex-wrap:wrap;">
+                    <a href="/?view=calendar" class="btn-action btn-primary">🗓️ Open 2027 Calendar</a>
+                    <button type="button" class="upload-toggle-btn" onclick="toggleUploadBox()">📤 Upload Fixtures</button>
+                </div>
             </div>
         {% else %}
             {% for f in fixtures %}
-            <div class="fixture-item {% if f.is_played %}fixture-played{% else %}fixture-upcoming{% endif %}">
+            <div class="fixture-item clickable-fixture {% if f.is_played %}fixture-played{% else %}fixture-upcoming{% endif %}"
+                 onclick="openFixtureDetailFromCard(event, '/fixture/{{ f.fixture_id }}')">
                 <div class="fixture-row">
                     <div class="fixture-left">
                         <div class="fixture-date">
                             <span>📅 {{ f.fixture_date }}</span>
                             <span>&bull;</span>
                             <span>{% if f.venue == 'Home' %}🏠 Home (Northwick){% else %}🚌 Away (@ {{ f.opponent }}){% endif %}</span>
+                            {% if f.start_time %}<span>&bull; 🕒 {{ f.start_time }}</span>{% endif %}
+                            {% if f.format_rinks %}<span>&bull; {{ f.format_rinks }}</span>{% endif %}
                         </div>
                         <div class="fixture-opp">
-                            <span>vs {{ f.opponent }}</span>
+                            <a href="/fixture/{{ f.fixture_id }}" class="fixture-title-link">vs {{ f.opponent }}</a>
                             {% if f.match_type == 'NCL' %}
                                 <span class="badge badge-ncl">🏆 NCL League</span>
+                            {% elif f.match_type == 'Club' %}
+                                <span class="badge badge-friendly">🏅 Club</span>
                             {% else %}
                                 <span class="badge badge-friendly">🤝 Friendly</span>
                             {% endif %}
@@ -1613,6 +4943,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                                 <span class="badge badge-away">Away</span>
                             {% endif %}
                         </div>
+                        {% if f.venue_address %}
+                        <div class="away-address-row">
+                            <span>📍 {{ f.venue_address }}</span>
+                            <a href="{{ f.maps_url }}" target="_blank" rel="noopener noreferrer" class="maps-link">Open in Google Maps</a>
+                        </div>
+                        {% endif %}
                     </div>
 
                     <div class="fixture-right">
@@ -1620,22 +4956,21 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                             <span class="outcome-badge {{ f.result_class }}">
                                 {{ f.result }} &bull; {{ f.hp_disp }} - {{ f.ap_disp }}
                             </span>
-                            <a href="/?view=results" class="btn-action btn-view-scorecard">
-                                👁️ Scorecard
-                            </a>
                         {% else %}
-                            <span class="outcome-badge outcome-scheduled">
-                                ⏳ Scheduled
-                            </span>
-                            <a href="/?view=record&date={{ f.fixture_date }}&opponent={{ f.opponent }}&venue={{ f.venue }}&type={{ f.match_type }}&fixture_id={{ f.fixture_id }}" class="btn-action btn-record-score">
+                            <span class="outcome-badge outcome-scheduled">⏳ Scheduled</span>
+                        {% endif %}
+                        <a href="/fixture/{{ f.fixture_id }}" class="btn-action btn-view-scorecard">Match Details</a>
+                        {% if not f.is_played %}
+                            <a href="/?view=record&date={{ f.fixture_date }}&opponent={{ f.opponent|urlencode }}&venue={{ f.venue }}&type={{ f.match_type }}&fixture_id={{ f.fixture_id }}&calendar_date={{ f.calendar_date or f.fixture_date }}"
+                               class="btn-action btn-record-score">
                                 📝 Record Score
                             </a>
                         {% endif %}
                     </div>
                 </div>
 
-                {% if f.is_played %}
-                <div class="fixture-details-bar">
+                <div class="fixture-details-bar" {% if not f.is_played %}style="justify-content:flex-end;"{% endif %}>
+                    {% if f.is_played %}
                     <span>
                         Aggregate Shots: <strong>Northwick {{ f.agg_home }} &ndash; {{ f.agg_away }} {{ f.opponent }}</strong>
                         {% set diff = f.agg_home - f.agg_away %}
@@ -1643,19 +4978,17 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                             ({% if diff > 0 %}+{% endif %}{{ diff }})
                         </span>
                     </span>
-                    <form method="POST" action="/delete_fixture/{{ f.fixture_id }}" style="margin: 0;" onsubmit="return confirm('Remove this fixture?');">
-                        <input type="hidden" name="pin" value="1234">
-                        <button type="submit" class="btn-delete-toggle">Remove Fixture</button>
-                    </form>
+                    {% endif %}
+                    <button type="button" class="btn-delete-toggle" onclick="toggleDelete('fix-{{ f.fixture_id }}')">🗑️ Remove Fixture...</button>
                 </div>
-                {% else %}
-                <div class="fixture-details-bar" style="justify-content: flex-end;">
-                    <form method="POST" action="/delete_fixture/{{ f.fixture_id }}" style="margin: 0;">
-                        <input type="hidden" name="pin" value="1234">
-                        <button type="submit" class="btn-delete-toggle">Remove Fixture</button>
-                    </form>
-                </div>
-                {% endif %}
+                <form id="delete-form-fix-{{ f.fixture_id }}" class="delete-form" method="POST" action="/delete_fixture/{{ f.fixture_id }}">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    {% if not is_secretary %}
+                        <input type="password" name="pin" class="delete-pin-input" placeholder="Club PIN" required>
+                    {% endif %}
+                    <button type="submit" class="btn-delete-confirm">Confirm Remove</button>
+                    <button type="button" class="btn-delete-toggle" onclick="toggleDelete('fix-{{ f.fixture_id }}')" style="color: #64748b;">Cancel</button>
+                </form>
             </div>
             {% endfor %}
         {% endif %}
@@ -1663,25 +4996,506 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     {% endif %}
 
     <!-- ========================================== -->
-    <!-- VIEW 2: RESULTS HISTORY                   -->
+    <!-- VIEW 1B: FIXTURE / MATCH DETAILS PAGE      -->
+    <!-- ========================================== -->
+    {% if active_view == 'fixture_detail' and fixture_detail %}
+    <a href="/?view=fixtures" class="detail-back-link">&larr; Back to Fixtures</a>
+
+    <div class="card">
+        <div class="card-header" style="align-items:flex-start;">
+            <div>
+                <h2 class="card-title" style="font-size:1.3rem;">Northwick BC vs {{ fixture_detail.opponent }}</h2>
+                <div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:6px;">
+                    {% if fixture_detail.match_type == 'NCL' %}
+                        <span class="badge badge-ncl">🏆 NCL League</span>
+                    {% elif fixture_detail.match_type == 'Club' %}
+                        <span class="badge badge-friendly">🏅 Club</span>
+                    {% else %}
+                        <span class="badge badge-friendly">🤝 Friendly</span>
+                    {% endif %}
+                    {% if fixture_detail.venue == 'Home' %}
+                        <span class="badge badge-home">🏠 Home</span>
+                    {% else %}
+                        <span class="badge badge-away">🚌 Away</span>
+                    {% endif %}
+                </div>
+            </div>
+            <div>
+                {% if fixture_detail.is_played %}
+                    <span class="outcome-badge {{ fixture_detail.result_class }}">
+                        {{ fixture_detail.result }} &bull; {{ fixture_detail.hp_disp }} - {{ fixture_detail.ap_disp }}
+                    </span>
+                {% else %}
+                    <span class="outcome-badge outcome-scheduled">⏳ Scheduled</span>
+                {% endif %}
+            </div>
+        </div>
+
+        <div class="detail-info-grid">
+            <div class="detail-info-item">
+                <div class="detail-info-label">Date</div>
+                <div class="detail-info-value">📅 {{ fixture_detail.pretty_date }}</div>
+            </div>
+            <div class="detail-info-item">
+                <div class="detail-info-label">Start Time</div>
+                <div class="detail-info-value">🕒 {{ fixture_detail.start_time or 'TBC' }}</div>
+            </div>
+            <div class="detail-info-item">
+                <div class="detail-info-label">Venue</div>
+                <div class="detail-info-value">
+                    {% if fixture_detail.venue == 'Home' %}
+                        🏠 Home (Northwick Bowling Club)
+                    {% else %}
+                        🚌 Away (@ {{ fixture_detail.opponent }})
+                    {% endif %}
+                </div>
+            </div>
+            {% if fixture_detail.format_rinks %}
+            <div class="detail-info-item">
+                <div class="detail-info-label">Format / Rinks</div>
+                <div class="detail-info-value">{{ fixture_detail.format_rinks }}</div>
+            </div>
+            {% endif %}
+        </div>
+
+        {% if fixture_detail.venue == 'Away' %}
+        <div class="detail-away-box" style="flex-direction:column; align-items:stretch;">
+            <div style="display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap;">
+                <div>
+                    <div class="detail-info-label" style="color:#1d4ed8;">Away Ground Address</div>
+                    {% if fixture_detail.venue_address %}
+                        <div class="detail-away-address">📍 {{ fixture_detail.venue_address }}</div>
+                    {% else %}
+                        <div style="font-size:0.9rem; color:#475569; margin-top:2px;">
+                            No ground address saved for {{ fixture_detail.opponent }} yet.
+                        </div>
+                    {% endif %}
+                </div>
+                <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+                    {% if fixture_detail.maps_url %}
+                        <a href="{{ fixture_detail.maps_url }}" target="_blank" rel="noopener noreferrer" class="btn-maps-primary">
+                            🗺️ Open in Google Maps
+                        </a>
+                    {% endif %}
+                    <button type="button" class="btn-action btn-view-scorecard" onclick="toggleDetailAddressForm()">
+                        {% if fixture_detail.venue_address %}✏️ Edit Address{% else %}➕ Add Address{% endif %}
+                    </button>
+                </div>
+            </div>
+
+            <form id="detailAddressForm" method="POST" action="/clubs/address/save" style="display:none; margin-top:12px; padding-top:12px; border-top:1px dashed #93c5fd;">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="club_name" value="{{ fixture_detail.opponent }}">
+                <input type="hidden" name="fixture_id" value="{{ fixture_detail.fixture_id }}">
+                <input type="hidden" name="next_url" value="/fixture/{{ fixture_detail.fixture_id }}">
+
+                <label for="detailAwayAddrInput" style="color:#1e3a8a;">Ground Address for {{ fixture_detail.opponent }}</label>
+                <input type="text" id="detailAwayAddrInput" name="address" value="{{ fixture_detail.venue_address }}" placeholder="Street, Village/Town, Postcode" maxlength="300">
+
+                {% if not is_secretary %}
+                <div class="pin-wrapper" style="margin-top:0; margin-bottom:10px;">
+                    <label for="detailAwayAddrPin">Club PIN / Secretary Passcode</label>
+                    <input type="password" id="detailAwayAddrPin" name="pin" placeholder="Enter PIN to save address" required style="margin-bottom:0;">
+                </div>
+                {% endif %}
+
+                <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+                    <button type="submit" class="btn-submit" style="width:auto; padding:9px 16px; font-size:0.88rem;">💾 Save Address</button>
+                    <button type="button" class="btn-delete-toggle" onclick="toggleDetailAddressForm()">Cancel</button>
+                </div>
+            </form>
+        </div>
+        {% else %}
+        <div class="detail-away-box" style="background:#f0fdf4; border-color:#bbf7d0; border-left-color:var(--primary);">
+            <div>
+                <div class="detail-info-label" style="color:var(--primary);">Home Ground Address</div>
+                <div class="detail-away-address" style="color:#14532d;">📍 {{ fixture_detail.venue_address }}</div>
+            </div>
+            <a href="{{ fixture_detail.maps_url }}" target="_blank" rel="noopener noreferrer" class="btn-maps-primary" style="background:var(--primary);">
+                🗺️ Open in Google Maps
+            </a>
+        </div>
+        {% endif %}
+
+        {% if fixture_detail.cal_public_notes %}
+        <div style="background:#f8faf9; border:1px solid var(--border); border-radius:10px; padding:12px 14px; margin:12px 0; font-size:0.9rem;">
+            <div class="detail-info-label">Match Notes</div>
+            <div>{{ fixture_detail.cal_public_notes }}</div>
+        </div>
+        {% endif %}
+
+        {% if fixture_detail.is_played %}
+        <div style="margin-top:16px;">
+            <div class="aggregate-row">
+                <span class="agg-label">Match Result (All 4 Rinks):</span>
+                <span class="agg-score">
+                    Northwick <strong>{{ fixture_detail.agg_home }}</strong> &ndash; <strong>{{ fixture_detail.agg_away }}</strong> {{ fixture_detail.opponent }}
+                    <span style="font-weight: 600; color: {% if fixture_detail.agg_diff > 0 %}#166534{% elif fixture_detail.agg_diff < 0 %}#991b1b{% else %}#475569{% endif %};">
+                        ({% if fixture_detail.agg_diff > 0 %}+{% endif %}{{ fixture_detail.agg_diff }})
+                    </span>
+                </span>
+            </div>
+            <div class="rinks-grid">
+                <div class="rink-card {% if fixture_detail.rink1_home > fixture_detail.rink1_away %}rink-win{% elif fixture_detail.rink1_away > fixture_detail.rink1_home %}rink-loss{% endif %}">
+                    <div class="rink-num">Rink 1</div>
+                    <div class="rink-score">{{ fixture_detail.rink1_home }} &ndash; {{ fixture_detail.rink1_away }}</div>
+                </div>
+                <div class="rink-card {% if fixture_detail.rink2_home > fixture_detail.rink2_away %}rink-win{% elif fixture_detail.rink2_away > fixture_detail.rink2_home %}rink-loss{% endif %}">
+                    <div class="rink-num">Rink 2</div>
+                    <div class="rink-score">{{ fixture_detail.rink2_home }} &ndash; {{ fixture_detail.rink2_away }}</div>
+                </div>
+                <div class="rink-card {% if fixture_detail.rink3_home > fixture_detail.rink3_away %}rink-win{% elif fixture_detail.rink3_away > fixture_detail.rink3_home %}rink-loss{% endif %}">
+                    <div class="rink-num">Rink 3</div>
+                    <div class="rink-score">{{ fixture_detail.rink3_home }} &ndash; {{ fixture_detail.rink3_away }}</div>
+                </div>
+                <div class="rink-card {% if fixture_detail.rink4_home > fixture_detail.rink4_away %}rink-win{% elif fixture_detail.rink4_away > fixture_detail.rink4_home %}rink-loss{% endif %}">
+                    <div class="rink-num">Rink 4</div>
+                    <div class="rink-score">{{ fixture_detail.rink4_home }} &ndash; {{ fixture_detail.rink4_away }}</div>
+                </div>
+            </div>
+        </div>
+        {% endif %}
+
+        <div style="display:flex; gap:10px; flex-wrap:wrap; margin-top:16px; padding-top:14px; border-top:1px solid var(--border);">
+            {% if not fixture_detail.is_played %}
+                <a href="/?view=record&date={{ fixture_detail.fixture_date }}&opponent={{ fixture_detail.opponent|urlencode }}&venue={{ fixture_detail.venue }}&type={{ fixture_detail.match_type }}&fixture_id={{ fixture_detail.fixture_id }}&calendar_date={{ fixture_detail.calendar_date or fixture_detail.fixture_date }}"
+                   class="btn-action btn-record-score">
+                    📝 Record Match Score
+                </a>
+            {% else %}
+                <a href="/?view=results" class="btn-action btn-view-scorecard">All Match Results</a>
+            {% endif %}
+            <a href="/?view=calendar" class="btn-action btn-view-scorecard">🗓️ 2027 Calendar</a>
+        </div>
+    </div>
+
+    <!-- Previous Results History Box -->
+    <div class="card">
+        <div class="card-header">
+            <h2 class="card-title">Previous Results vs {{ fixture_detail.opponent }}</h2>
+            <button type="button" class="upload-toggle-btn" onclick="toggleOldResultsBox()">
+                📥 Load Old Results
+            </button>
+        </div>
+
+        <div id="oldResultsBox" class="upload-section {% if open_import_old %}active{% endif %}">
+            <div class="import-mode-tabs">
+                <button type="button" id="tabOldSingle" class="import-mode-btn active" onclick="switchOldResultsTab('single')">Add One Past Result</button>
+                <button type="button" id="tabOldBulk" class="import-mode-btn" onclick="switchOldResultsTab('bulk')">Upload CSV / Paste List</button>
+            </div>
+
+            <form id="oldSingleForm" method="POST" action="/results/import_historical">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="import_mode" value="single">
+                <input type="hidden" name="next_url" value="/fixture/{{ fixture_detail.fixture_id }}">
+
+                <div class="form-grid-2">
+                    <div>
+                        <label for="hist_single_date">Match Date</label>
+                        <input type="date" id="hist_single_date" name="match_date" required>
+                    </div>
+                    <div>
+                        <label for="hist_single_opp">Opposing Club</label>
+                        <input type="text" id="hist_single_opp" name="opponent" value="{{ fixture_detail.opponent }}" required maxlength="120">
+                    </div>
+                </div>
+                <div class="form-grid-2">
+                    <div>
+                        <label for="hist_single_venue">Venue</label>
+                        <select id="hist_single_venue" name="venue">
+                            <option value="Home">Home</option>
+                            <option value="Away" {% if fixture_detail.venue == 'Away' %}selected{% endif %}>Away</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label for="hist_single_type">Competition</label>
+                        <select id="hist_single_type" name="match_type">
+                            <option value="NCL" {% if fixture_detail.match_type == 'NCL' %}selected{% endif %}>NCL</option>
+                            <option value="Friendly" {% if fixture_detail.match_type == 'Friendly' %}selected{% endif %}>Friendly</option>
+                            <option value="Club" {% if fixture_detail.match_type == 'Club' %}selected{% endif %}>Club</option>
+                        </select>
+                    </div>
+                </div>
+                <div class="form-grid-2">
+                    <div>
+                        <label for="hist_single_nws">Northwick Shots</label>
+                        <input type="number" id="hist_single_nws" name="northwick_shots" min="0" max="500" placeholder="e.g. 74">
+                    </div>
+                    <div>
+                        <label for="hist_single_ops">{{ fixture_detail.opponent }} Shots</label>
+                        <input type="number" id="hist_single_ops" name="opponent_shots" min="0" max="500" placeholder="e.g. 68">
+                    </div>
+                </div>
+                <div class="form-grid-2">
+                    <div>
+                        <label for="hist_single_nwp">Northwick Points (optional)</label>
+                        <input type="number" step="0.5" id="hist_single_nwp" name="northwick_points" min="0" max="100" placeholder="e.g. 8">
+                    </div>
+                    <div>
+                        <label for="hist_single_opp_p">{{ fixture_detail.opponent }} Points (optional)</label>
+                        <input type="number" step="0.5" id="hist_single_opp_p" name="opponent_points" min="0" max="100" placeholder="e.g. 2">
+                    </div>
+                </div>
+                <div>
+                    <label for="hist_single_notes">Notes (optional)</label>
+                    <input type="text" id="hist_single_notes" name="notes" maxlength="300" placeholder="e.g. 2026 season, rain shortened">
+                </div>
+
+                {% if not is_secretary %}
+                <div class="pin-wrapper" style="margin-top:0; margin-bottom:12px;">
+                    <label for="hist_single_pin">Club PIN / Secretary Passcode</label>
+                    <input type="password" id="hist_single_pin" name="pin" placeholder="Enter PIN to save" required style="margin-bottom:0;">
+                </div>
+                {% endif %}
+
+                <div style="display:flex; gap:10px; align-items:center;">
+                    <button type="submit" class="btn-submit" style="padding:10px 16px; font-size:0.9rem;">Save Past Result</button>
+                    <button type="button" class="btn-delete-toggle" onclick="toggleOldResultsBox()">Cancel</button>
+                </div>
+            </form>
+
+            <form id="oldBulkForm" method="POST" action="/results/import_historical" enctype="multipart/form-data" style="display:none;">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="import_mode" value="bulk">
+                <input type="hidden" name="next_url" value="/fixture/{{ fixture_detail.fixture_id }}">
+
+                <p style="font-size:0.84rem; color:var(--muted); margin:0 0 8px;">
+                    Upload a <strong>.CSV</strong> or <strong>.TXT</strong> file, or paste past results below. Past results are kept separate from current season stats.
+                </p>
+                <div class="sample-format-box">
+                    <strong>Format:</strong> Date, Opponent, Venue, Competition, Northwick Shots, Opponent Shots, [NW Pts, Opp Pts]<br>
+                    <em>Examples:</em><br>
+                    2026-06-14, {{ fixture_detail.opponent }}, Away, NCL, 74, 68, 8, 2<br>
+                    12/07/2025, {{ fixture_detail.opponent }}, Home, Friendly, 62-71
+                </div>
+
+                <label for="hist_file_det">Select Results File (.csv, .txt)</label>
+                <input type="file" id="hist_file_det" name="historical_file" accept=".csv,.txt" style="margin-bottom:10px;">
+
+                <label for="hist_text_det">Or Paste Past Result Lines</label>
+                <textarea id="hist_text_det" name="historical_text" rows="5" placeholder="2026-06-14, {{ fixture_detail.opponent }}, Away, NCL, 74, 68, 8, 2"></textarea>
+
+                {% if not is_secretary %}
+                <div class="pin-wrapper" style="margin-top:0; margin-bottom:12px;">
+                    <label for="hist_bulk_pin">Club PIN / Secretary Passcode</label>
+                    <input type="password" id="hist_bulk_pin" name="pin" placeholder="Enter PIN to import" required style="margin-bottom:0;">
+                </div>
+                {% endif %}
+
+                <div style="display:flex; gap:10px; align-items:center;">
+                    <button type="submit" class="btn-submit" style="padding:10px 16px; font-size:0.9rem;">📥 Import Old Results</button>
+                    <button type="button" class="btn-delete-toggle" onclick="toggleOldResultsBox()">Cancel</button>
+                </div>
+            </form>
+        </div>
+
+        {% if h2h_history and h2h_history.played > 0 %}
+            <div class="h2h-summary-strip">
+                <span class="h2h-stat-pill">Played: {{ h2h_history.played }}</span>
+                <span class="h2h-stat-pill" style="color:#166534;">Won: {{ h2h_history.wins }}</span>
+                <span class="h2h-stat-pill" style="color:#475569;">Drawn: {{ h2h_history.draws }}</span>
+                <span class="h2h-stat-pill" style="color:#991b1b;">Lost: {{ h2h_history.losses }}</span>
+                {% if h2h_history.has_shots %}
+                <span class="h2h-stat-pill">
+                    Shots: {{ h2h_history.shots_for }} &ndash; {{ h2h_history.shots_against }}
+                    ({% if h2h_history.shot_diff > 0 %}+{% endif %}{{ h2h_history.shot_diff }})
+                </span>
+                {% endif %}
+            </div>
+
+            {% for r in h2h_history.records %}
+            <div class="h2h-row">
+                <div>
+                    <div style="font-weight:700; font-size:0.95rem; color:var(--text); display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                        <span>📅 {{ r.match_date }}</span>
+                        {% if r.venue == 'Home' %}
+                            <span class="badge badge-home">Home</span>
+                        {% else %}
+                            <span class="badge badge-away">Away</span>
+                        {% endif %}
+                        {% if r.match_type == 'NCL' %}
+                            <span class="badge badge-ncl">NCL</span>
+                        {% else %}
+                            <span class="badge badge-friendly">{{ r.match_type }}</span>
+                        {% endif %}
+                    </div>
+                    <div style="font-size:0.86rem; color:var(--muted); margin-top:4px;">
+                        {% if r.northwick_shots is not none and r.opponent_shots is not none %}
+                            Shots: <strong style="color:var(--text);">Northwick {{ r.northwick_shots }} &ndash; {{ r.opponent_shots }} {{ r.opponent }}</strong>
+                            {% if r.shot_diff is not none %}
+                                <span style="font-weight:700; color:{% if r.shot_diff > 0 %}#166534{% elif r.shot_diff < 0 %}#991b1b{% else %}#475569{% endif %};">
+                                    ({% if r.shot_diff > 0 %}+{% endif %}{{ r.shot_diff }})
+                                </span>
+                            {% endif %}
+                        {% endif %}
+                        {% if r.has_points %}
+                            {% if r.northwick_shots is not none %} &bull; {% endif %}
+                            Points: <strong style="color:var(--text);">{{ r.nw_pts_disp }} &ndash; {{ r.opp_pts_disp }}</strong>
+                        {% endif %}
+                        {% if r.notes %}
+                            <div style="margin-top:2px; font-style:italic;">{{ r.notes }}</div>
+                        {% endif %}
+                    </div>
+                </div>
+                <div>
+                    <span class="outcome-badge {{ r.result_class }}">{{ r.outcome }}</span>
+                </div>
+            </div>
+            {% endfor %}
+        {% else %}
+            <div class="empty-state" style="padding:26px 14px;">
+                <div style="font-weight:600; font-size:0.98rem; color:var(--text);">
+                    No previous results against {{ fixture_detail.opponent }} yet
+                </div>
+                <div style="font-size:0.84rem; margin:6px 0 14px;">
+                    Load past season scores by CSV or add them one at a time to build your head-to-head history.
+                </div>
+                <button type="button" class="upload-toggle-btn" onclick="toggleOldResultsBox()">
+                    📥 Load Old Results
+                </button>
+            </div>
+        {% endif %}
+    </div>
+    {% endif %}
+
+    <!-- ========================================== -->
+    <!-- VIEW 2: RESULTS HISTORY                    -->
     <!-- ========================================== -->
     {% if active_view == 'results' %}
     <div class="card">
         <div class="card-header">
-            <h2 class="card-title">🏆 Match Results & Scorecards</h2>
-            
-            <!-- Filter Tabs -->
-            <div class="filter-tabs" style="margin-bottom: 0;">
-                <a href="/?view=results&filter=all" class="filter-tab {% if current_filter == 'all' %}active{% endif %}">
-                    All Matches ({{ stats.played }})
-                </a>
-                <a href="/?view=results&filter=NCL" class="filter-tab {% if current_filter == 'NCL' %}active{% endif %}">
-                    🏆 NCL League ({{ stats.ncl_played }})
-                </a>
-                <a href="/?view=results&filter=Friendly" class="filter-tab {% if current_filter == 'Friendly' %}active{% endif %}">
-                    🤝 Friendly ({{ stats.friendly_played }})
-                </a>
+            <h2 class="card-title">Match Results</h2>
+            <button type="button" class="upload-toggle-btn" onclick="toggleOldResultsBox()">
+                📥 Load Old Results
+            </button>
+        </div>
+
+        <div id="oldResultsBox" class="upload-section {% if open_import_old %}active{% endif %}">
+            <h3 style="margin-top:0; font-size:1rem; color:#0369a1; display:flex; align-items:center; gap:6px;">
+                <span>📥</span> Load Old / Past Season Results
+            </h3>
+            <p style="font-size:0.84rem; color:var(--muted); margin:0 0 12px;">
+                Loaded old results appear in the head-to-head history box on every Match Details page without changing current-season Score Tracker stats.
+            </p>
+            <div class="import-mode-tabs">
+                <button type="button" id="tabOldBulk" class="import-mode-btn active" onclick="switchOldResultsTab('bulk')">Upload CSV / Paste List</button>
+                <button type="button" id="tabOldSingle" class="import-mode-btn" onclick="switchOldResultsTab('single')">Add One Past Result</button>
             </div>
+
+            <form id="oldBulkForm" method="POST" action="/results/import_historical" enctype="multipart/form-data">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="import_mode" value="bulk">
+                <input type="hidden" name="next_url" value="/?view=results">
+
+                <div class="sample-format-box">
+                    <strong>Format:</strong> Date, Opponent, Venue (Home/Away), Competition (NCL/Friendly/Club), Northwick Shots, Opponent Shots, [NW Pts, Opp Pts], [Notes]<br>
+                    <em>Examples:</em><br>
+                    2026-06-14, Broadway, Away, NCL, 74, 68, 8, 2<br>
+                    12/07/2025, Overbury, Home, Friendly, 62-71<br>
+                    2025-05-22, Chipping Campden, Home, NCL, 80, 64, 10, 0, Great evening
+                </div>
+
+                <label for="hist_file_res">Select Results File (.csv, .txt)</label>
+                <input type="file" id="hist_file_res" name="historical_file" accept=".csv,.txt" style="margin-bottom:10px;">
+
+                <label for="hist_text_res">Or Paste Past Result Lines</label>
+                <textarea id="hist_text_res" name="historical_text" rows="5" placeholder="2026-06-14, Broadway, Away, NCL, 74, 68, 8, 2&#10;12/07/2025, Overbury, Home, Friendly, 62-71"></textarea>
+
+                {% if not is_secretary %}
+                <div class="pin-wrapper" style="margin-top:0; margin-bottom:12px;">
+                    <label for="hist_res_bulk_pin">Club PIN / Secretary Passcode</label>
+                    <input type="password" id="hist_res_bulk_pin" name="pin" placeholder="Enter PIN to import" required style="margin-bottom:0;">
+                </div>
+                {% endif %}
+
+                <div style="display:flex; gap:10px; align-items:center;">
+                    <button type="submit" class="btn-submit" style="padding:10px 16px; font-size:0.9rem;">📥 Import Old Results</button>
+                    <button type="button" class="btn-delete-toggle" onclick="toggleOldResultsBox()">Cancel</button>
+                </div>
+            </form>
+
+            <form id="oldSingleForm" method="POST" action="/results/import_historical" style="display:none;">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="import_mode" value="single">
+                <input type="hidden" name="next_url" value="/?view=results">
+
+                <div class="form-grid-2">
+                    <div>
+                        <label for="res_hist_date">Match Date</label>
+                        <input type="date" id="res_hist_date" name="match_date" required>
+                    </div>
+                    <div>
+                        <label for="res_hist_opp">Opposing Club</label>
+                        <input type="text" id="res_hist_opp" name="opponent" list="knownClubsList" placeholder="e.g. Broadway" required maxlength="120">
+                    </div>
+                </div>
+                <div class="form-grid-2">
+                    <div>
+                        <label for="res_hist_venue">Venue</label>
+                        <select id="res_hist_venue" name="venue">
+                            <option value="Home">Home</option>
+                            <option value="Away">Away</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label for="res_hist_type">Competition</label>
+                        <select id="res_hist_type" name="match_type">
+                            <option value="NCL">NCL</option>
+                            <option value="Friendly">Friendly</option>
+                            <option value="Club">Club</option>
+                        </select>
+                    </div>
+                </div>
+                <div class="form-grid-2">
+                    <div>
+                        <label for="res_hist_nws">Northwick Shots</label>
+                        <input type="number" id="res_hist_nws" name="northwick_shots" min="0" max="500" placeholder="e.g. 74">
+                    </div>
+                    <div>
+                        <label for="res_hist_ops">Opponent Shots</label>
+                        <input type="number" id="res_hist_ops" name="opponent_shots" min="0" max="500" placeholder="e.g. 68">
+                    </div>
+                </div>
+                <div class="form-grid-2">
+                    <div>
+                        <label for="res_hist_nwp">Northwick Points (optional)</label>
+                        <input type="number" step="0.5" id="res_hist_nwp" name="northwick_points" min="0" max="100" placeholder="e.g. 8">
+                    </div>
+                    <div>
+                        <label for="res_hist_opp_p">Opponent Points (optional)</label>
+                        <input type="number" step="0.5" id="res_hist_opp_p" name="opponent_points" min="0" max="100" placeholder="e.g. 2">
+                    </div>
+                </div>
+                <div>
+                    <label for="res_hist_notes">Notes (optional)</label>
+                    <input type="text" id="res_hist_notes" name="notes" maxlength="300" placeholder="Optional match note">
+                </div>
+
+                {% if not is_secretary %}
+                <div class="pin-wrapper" style="margin-top:0; margin-bottom:12px;">
+                    <label for="hist_res_single_pin">Club PIN / Secretary Passcode</label>
+                    <input type="password" id="hist_res_single_pin" name="pin" placeholder="Enter PIN to save" required style="margin-bottom:0;">
+                </div>
+                {% endif %}
+
+                <div style="display:flex; gap:10px; align-items:center;">
+                    <button type="submit" class="btn-submit" style="padding:10px 16px; font-size:0.9rem;">Save Past Result</button>
+                    <button type="button" class="btn-delete-toggle" onclick="toggleOldResultsBox()">Cancel</button>
+                </div>
+            </form>
+
+            {% if historical_results %}
+            <div style="margin-top:14px; padding-top:10px; border-top:1px dashed var(--border); display:flex; justify-content:flex-end;">
+                <form method="POST" action="/results/historical/clear" style="display:flex; align-items:center; gap:6px;">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <input type="hidden" name="next_url" value="/?view=results">
+                    {% if not is_secretary %}
+                        <input type="password" name="pin" class="delete-pin-input" placeholder="PIN to clear all" required>
+                    {% endif %}
+                    <button type="submit" class="btn-delete-confirm">Clear All Old Results</button>
+                </form>
+            </div>
+            {% endif %}
         </div>
 
         {% if not matches %}
@@ -1689,7 +5503,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 <div class="empty-icon">📋</div>
                 <div style="font-weight: 600; font-size: 1rem; color: var(--text);">No matches recorded {% if current_filter != 'all' %}for this filter{% endif %}</div>
                 <div style="font-size: 0.82rem; margin-top: 4px; margin-bottom: 14px;">
-                    Use the 'Record New Match Score' tab to enter scorecards for played matches.
+                    Use the 'Record Score' tab to enter scorecards for played matches.
                 </div>
                 <a href="/?view=record" class="btn-action btn-record-score" style="display: inline-flex;">
                     📝 Record Match Score Now
@@ -1748,7 +5562,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 </span>
             </div>
 
-            <!-- Individual Rink Scores -->
             <div class="rinks-grid">
                 <div class="rink-card {% if m.rink1_home > m.rink1_away %}rink-win{% elif m.rink1_away > m.rink1_home %}rink-loss{% endif %}">
                     <div class="rink-num">Rink 1</div>
@@ -1768,35 +5581,102 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 </div>
             </div>
 
-            <!-- PIN-protected delete trigger -->
             <div class="match-actions">
-                <button type="button" class="btn-delete-toggle" onclick="toggleDelete({{ m.id }})">
+                <button type="button" class="btn-delete-toggle" onclick="toggleDelete('{{ m.id }}')">
                     🗑️ Delete Match...
                 </button>
             </div>
             <form id="delete-form-{{ m.id }}" class="delete-form" method="POST" action="/delete/{{ m.id }}">
-                <input type="password" name="pin" class="delete-pin-input" placeholder="Club PIN" inputmode="numeric" required>
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                {% if not is_secretary %}
+                    <input type="password" name="pin" class="delete-pin-input" placeholder="Club PIN" required>
+                {% endif %}
                 <button type="submit" class="btn-delete-confirm">Confirm Delete</button>
-                <button type="button" class="btn-delete-toggle" onclick="toggleDelete({{ m.id }})" style="color: #64748b;">Cancel</button>
+                <button type="button" class="btn-delete-toggle" onclick="toggleDelete('{{ m.id }}')" style="color: #64748b;">Cancel</button>
+            </form>
+        </div>
+        {% endfor %}
+    </div>
+
+    {% if historical_results %}
+    <div class="card">
+        <div class="card-header">
+            <h2 class="card-title">Loaded Past Results ({{ historical_results|length }})</h2>
+        </div>
+        {% for h in historical_results %}
+        <div class="h2h-row">
+            <div>
+                <div style="font-weight:700; font-size:0.95rem; color:var(--text); display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                    <span>vs {{ h.opponent }}</span>
+                    {% if h.venue == 'Home' %}
+                        <span class="badge badge-home">Home</span>
+                    {% else %}
+                        <span class="badge badge-away">Away</span>
+                    {% endif %}
+                    {% if h.match_type == 'NCL' %}
+                        <span class="badge badge-ncl">NCL</span>
+                    {% else %}
+                        <span class="badge badge-friendly">{{ h.match_type }}</span>
+                    {% endif %}
+                </div>
+                <div style="font-size:0.85rem; color:var(--muted); margin-top:4px;">
+                    <span>📅 {{ h.match_date }}</span>
+                    {% if h.northwick_shots is not none and h.opponent_shots is not none %}
+                        &bull; Shots: <strong style="color:var(--text);">Northwick {{ h.northwick_shots }} &ndash; {{ h.opponent_shots }} {{ h.opponent }}</strong>
+                        {% if h.shot_diff is not none %}
+                            <span style="font-weight:700; color:{% if h.shot_diff > 0 %}#166534{% elif h.shot_diff < 0 %}#991b1b{% else %}#475569{% endif %};">
+                                ({% if h.shot_diff > 0 %}+{% endif %}{{ h.shot_diff }})
+                            </span>
+                        {% endif %}
+                    {% endif %}
+                    {% if h.nw_pts_disp != '' and h.opp_pts_disp != '' %}
+                        &bull; Points: <strong style="color:var(--text);">{{ h.nw_pts_disp }} &ndash; {{ h.opp_pts_disp }}</strong>
+                    {% endif %}
+                    {% if h.notes %}
+                        <div style="margin-top:2px; font-style:italic;">{{ h.notes }}</div>
+                    {% endif %}
+                </div>
+            </div>
+            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                <span class="outcome-badge {{ h.result_class }}">{{ h.outcome }}</span>
+                <button type="button" class="btn-delete-toggle" onclick="toggleDelete('hist-{{ h.id }}')">🗑️</button>
+            </div>
+            <form id="delete-form-hist-{{ h.id }}" class="delete-form" method="POST" action="/results/historical/{{ h.id }}/delete" style="width:100%;">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="next_url" value="/?view=results">
+                {% if not is_secretary %}
+                    <input type="password" name="pin" class="delete-pin-input" placeholder="Club PIN" required>
+                {% endif %}
+                <button type="submit" class="btn-delete-confirm">Confirm Delete</button>
+                <button type="button" class="btn-delete-toggle" onclick="toggleDelete('hist-{{ h.id }}')" style="color:#64748b;">Cancel</button>
             </form>
         </div>
         {% endfor %}
     </div>
     {% endif %}
+    {% endif %}
 
     <!-- ========================================== -->
-    <!-- VIEW 3: RECORD NEW MATCH SCORE            -->
+    <!-- VIEW 3: RECORD NEW MATCH SCORE             -->
     <!-- ========================================== -->
     {% if active_view == 'record' %}
     <div class="card" style="border-top: 4px solid var(--primary);">
         <div class="card-header">
             <h2 class="card-title">📝 Record New Match Score</h2>
-            <span style="font-size: 0.75rem; background: var(--accent-bg); color: #854d0e; padding: 2px 8px; border-radius: 12px; font-weight: 700;">PIN Protected</span>
+            {% if is_secretary %}
+                <span style="font-size: 0.75rem; background: #dcfce7; color: #166534; padding: 3px 10px; border-radius: 12px; font-weight: 700;">🛡️ Authorized via Secretary Mode</span>
+            {% else %}
+                <span style="font-size: 0.75rem; background: var(--accent-bg); color: #854d0e; padding: 3px 10px; border-radius: 12px; font-weight: 700;">PIN Protected</span>
+            {% endif %}
         </div>
 
         <form method="POST" action="/add" id="scoreForm">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
             {% if prefill.fixture_id %}
                 <input type="hidden" name="fixture_id" value="{{ prefill.fixture_id }}">
+            {% endif %}
+            {% if prefill.calendar_date %}
+                <input type="hidden" name="calendar_date" value="{{ prefill.calendar_date }}">
             {% endif %}
 
             <div class="form-row-2">
@@ -1817,7 +5697,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 </div>
             </div>
 
-            <!-- Venue & Match Type Selection -->
             <div class="form-row-2">
                 <div>
                     <label>Venue (Home / Away)</label>
@@ -1861,21 +5740,18 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 <span class="rink-vs">&ndash;</span>
                 <input type="number" id="r1_a" name="r1_a" placeholder="0" min="0" required oninput="updateLiveCalc()">
             </div>
-
             <div class="rink-entry-row">
                 <span class="rink-entry-label">Rink 2</span>
                 <input type="number" id="r2_h" name="r2_h" placeholder="0" min="0" required oninput="updateLiveCalc()">
                 <span class="rink-vs">&ndash;</span>
                 <input type="number" id="r2_a" name="r2_a" placeholder="0" min="0" required oninput="updateLiveCalc()">
             </div>
-
             <div class="rink-entry-row">
                 <span class="rink-entry-label">Rink 3</span>
                 <input type="number" id="r3_h" name="r3_h" placeholder="0" min="0" required oninput="updateLiveCalc()">
                 <span class="rink-vs">&ndash;</span>
                 <input type="number" id="r3_a" name="r3_a" placeholder="0" min="0" required oninput="updateLiveCalc()">
             </div>
-
             <div class="rink-entry-row">
                 <span class="rink-entry-label">Rink 4</span>
                 <input type="number" id="r4_h" name="r4_h" placeholder="0" min="0" required oninput="updateLiveCalc()">
@@ -1883,33 +5759,551 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 <input type="number" id="r4_a" name="r4_a" placeholder="0" min="0" required oninput="updateLiveCalc()">
             </div>
 
-            <!-- Real-time calculation preview for scorekeeper verification -->
             <div class="live-preview" id="livePreview">
-                <div>
-                    <strong>Total Shots:</strong> <span id="previewShots">Northwick 0 &ndash; 0 Opponent</span>
-                </div>
-                <div>
-                    <strong>Projected Points:</strong> <span id="previewPoints">Northwick 0 &ndash; 0 Opponent (0/10 pts)</span>
-                </div>
+                <div><strong>Total Shots:</strong> <span id="previewShots">Northwick 0 &ndash; 0 Opponent</span></div>
+                <div><strong>Projected Points:</strong> <span id="previewPoints">Northwick 0 &ndash; 0 Opponent (0/10 pts)</span></div>
             </div>
 
+            {% if not is_secretary %}
             <div class="pin-wrapper">
-                <label for="pin">Club Security PIN (Default: 1234)</label>
-                <input type="password" id="pin" name="pin" placeholder="Enter PIN to save score" inputmode="numeric" required style="margin-bottom: 0;">
+                <label for="pin">Club Security PIN / Secretary Passcode</label>
+                {% if has_club_pin_or_sec %}
+                    <input type="password" id="pin" name="pin" placeholder="Enter Club PIN or Secretary Passcode" required style="margin-bottom: 0;">
+                {% else %}
+                    <p style="font-size:0.82rem; color:#854d0e; margin:4px 0 8px;">No Club PIN or Secretary Passcode configured yet. Set up your Secretary Passcode first:</p>
+                    <button type="button" class="btn-action btn-amber" onclick="openModal('secretaryAuthModal')">🔐 Set Up Secretary Passcode</button>
+                {% endif %}
             </div>
+            {% endif %}
 
             <button type="submit" class="btn-submit">💾 Save Match Score</button>
         </form>
     </div>
     {% endif %}
 
-    <footer>
-        <p>&copy; Northwick Bowling Club &bull; <a href="https://northwickbowlingclub.uk/" target="_blank" rel="noopener noreferrer">northwickbowlingclub.uk</a></p>
-        <p style="font-size: 0.72rem; color: #94a3b8; margin-top: 4px;">Single-File Python 3.11 Flask &bull; SQLite Storage at <code>/data/ncl_bowls.db</code></p>
-    </footer>
+    <!-- ========================================== -->
+    <!-- VIEW 4: CLUB FIXTURE SECRETARIES DIRECTORY -->
+    <!-- ========================================== -->
+    {% if active_view == 'secretaries' %}
+        {% if not is_secretary %}
+        <div class="card" style="text-align:center; padding:36px 22px;">
+            <div style="font-size:2.4rem; margin-bottom:8px;">🔒</div>
+            <h2 style="margin:0 0 8px; color:var(--primary); font-size:1.2rem;">Club Fixture Secretaries Directory</h2>
+            <p style="font-size:0.88rem; color:var(--muted); max-width:480px; margin:0 auto 18px;">
+                To protect secretaries&apos; personal email addresses and phone numbers, the club contacts directory and auto-fill are only accessible in Fixtures Secretary Mode.
+            </p>
+            <button type="button" class="btn-action btn-primary" style="padding:10px 18px; font-size:0.9rem;" onclick="openModal('secretaryAuthModal')">
+                {% if sec_auth.needs_setup %}🔐 Set Up Fixtures Secretary Mode{% else %}🔓 Unlock Fixtures Secretary Mode{% endif %}
+            </button>
+        </div>
+        {% else %}
+        <div class="card" id="secFormCard" style="border-top: 4px solid var(--primary);">
+            <div class="card-header">
+                <div>
+                    <h2 class="card-title" id="secFormTitle">📇 Add / Update Club Fixture Secretary</h2>
+                    <div style="font-size:0.8rem; color:var(--muted); margin-top:2px;">
+                        Saved contacts automatically populate the Proposal screen whenever that opposing club is selected.
+                    </div>
+                </div>
+                <button type="button" id="secFormResetBtn" class="btn-action btn-neutral" style="display:none;" onclick="resetSecretaryForm()">
+                    + Add New Club
+                </button>
+            </div>
 
+            <form method="POST" action="/secretaries/save" id="clubSecretaryForm">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="secretary_id" id="secEditId" value="">
+
+                <div class="form-row-2">
+                    <div>
+                        <label for="secClubName">Club Name *</label>
+                        <input type="text" id="secClubName" name="club_name" list="knownClubsList" placeholder="e.g. Broadway" required maxlength="120">
+                    </div>
+                    <div>
+                        <label for="secContactName">Fixture Secretary Name</label>
+                        <input type="text" id="secContactName" name="contact_name" placeholder="Full name" maxlength="120">
+                    </div>
+                </div>
+
+                <div class="form-row-2">
+                    <div>
+                        <label for="secContactEmail">Email Address</label>
+                        <input type="email" id="secContactEmail" name="contact_email" placeholder="secretary@club.uk" maxlength="160">
+                    </div>
+                    <div>
+                        <label for="secContactPhone">Phone Number</label>
+                        <input type="tel" id="secContactPhone" name="contact_phone" maxlength="40">
+                    </div>
+                </div>
+
+                <label for="secAddress">Club Ground Address (Used for Away Games &amp; Google Maps Link)</label>
+                <input type="text" id="secAddress" name="address" placeholder="Street, village/town, postcode" maxlength="300">
+
+                <label for="secNotes">Notes (Optional &mdash; e.g. preferred match days, parking, assistant contact)</label>
+                <input type="text" id="secNotes" name="notes" placeholder="Optional club notes..." maxlength="400">
+
+                <button type="submit" class="btn-submit" id="secSubmitBtn">💾 Save Club Secretary</button>
+            </form>
+        </div>
+
+        <div class="card">
+            <div class="card-header">
+                <div>
+                    <h2 class="card-title">📋 Club Fixture Secretaries ({{ club_secretaries|length }})</h2>
+                    <div style="font-size:0.8rem; color:var(--muted); margin-top:2px;">
+                        {{ secretaries_filled_count }} of {{ club_secretaries|length }} club(s) have details saved
+                    </div>
+                </div>
+                <input type="search" id="secSearchInput" placeholder="Filter clubs or names..." oninput="filterSecretariesTable(this.value)" style="width:220px; margin-bottom:0; padding:7px 10px; font-size:0.84rem;">
+            </div>
+
+            <div class="sec-table-wrap">
+                <table class="sec-table" id="secretariesTable">
+                    <thead>
+                        <tr>
+                            <th>Club</th>
+                            <th>Fixture Secretary</th>
+                            <th>Email</th>
+                            <th>Phone</th>
+                            <th>Ground Address</th>
+                            <th>Notes</th>
+                            <th style="text-align:right;">Actions</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for s in club_secretaries %}
+                        <tr class="sec-row" data-search="{{ (s.club_name ~ ' ' ~ s.contact_name ~ ' ' ~ s.contact_email ~ ' ' ~ s.contact_phone ~ ' ' ~ s.address ~ ' ' ~ s.notes)|lower }}">
+                            <td><strong>{{ s.club_name }}</strong></td>
+                            <td>
+                                {% if s.contact_name %}
+                                    {{ s.contact_name }}
+                                {% else %}
+                                    <span style="color:#94a3b8; font-style:italic;">Not set</span>
+                                {% endif %}
+                            </td>
+                            <td>
+                                {% if s.contact_email %}
+                                    <a href="mailto:{{ s.contact_email }}" class="sec-contact-link">{{ s.contact_email }}</a>
+                                {% else %}
+                                    <span style="color:#94a3b8;">&mdash;</span>
+                                {% endif %}
+                            </td>
+                            <td>
+                                {% if s.contact_phone %}
+                                    <a href="tel:{{ s.contact_phone }}" class="sec-contact-link">{{ s.contact_phone }}</a>
+                                {% else %}
+                                    <span style="color:#94a3b8;">&mdash;</span>
+                                {% endif %}
+                            </td>
+                            <td style="font-size:0.8rem; max-width:220px;">
+                                {% if s.address %}
+                                    <div>{{ s.address }}</div>
+                                    <a href="{{ s.maps_url }}" target="_blank" rel="noopener noreferrer" class="maps-link" style="margin-top:4px;">📍 Google Maps</a>
+                                {% else %}
+                                    <span style="color:#94a3b8;">&mdash;</span>
+                                {% endif %}
+                            </td>
+                            <td style="font-size:0.8rem; color:var(--muted); max-width:180px;">{{ s.notes or '—' }}</td>
+                            <td style="text-align:right; white-space:nowrap;">
+                                <button type="button" class="btn-action btn-neutral"
+                                    data-id="{{ s.id }}"
+                                    data-club="{{ s.club_name }}"
+                                    data-name="{{ s.contact_name }}"
+                                    data-email="{{ s.contact_email }}"
+                                    data-phone="{{ s.contact_phone }}"
+                                    data-address="{{ s.address }}"
+                                    data-notes="{{ s.notes }}"
+                                    onclick="editClubSecretary(this)">
+                                    ✏️ Edit
+                                </button>
+                                <button type="button" class="btn-delete-toggle" onclick="toggleDelete('sec-{{ s.id }}')" title="Remove club">🗑️</button>
+                                <form id="delete-form-sec-{{ s.id }}" class="delete-form" method="POST" action="/secretaries/delete/{{ s.id }}" style="justify-content:flex-end;">
+                                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                                    <button type="submit" class="btn-delete-confirm">Confirm Remove</button>
+                                    <button type="button" class="btn-delete-toggle" onclick="toggleDelete('sec-{{ s.id }}')" style="color:#64748b;">Cancel</button>
+                                </form>
+                            </td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+        {% endif %}
+    {% endif %}
+
+    <footer>
+        <p>Northwick Bowling Club &bull; <a href="https://northwickbowlingclub.uk/" target="_blank" rel="noopener noreferrer">northwickbowlingclub.uk</a></p>
+    </footer>
 </div>
 
+<!-- ====================================================== -->
+<!-- MODAL 1: VISITING CLUB FIXTURE REQUEST                 -->
+<!-- ====================================================== -->
+<div class="modal-backdrop" id="requestModal" onclick="backdropClose(event, 'requestModal')">
+    <div class="modal-box">
+        <div class="modal-header">
+            <h3>📩 Propose a 2027 Fixture</h3>
+            <button type="button" class="modal-close" onclick="closeModal('requestModal')">&times;</button>
+        </div>
+        <div class="modal-body">
+            <div class="modal-date-banner">
+                <span id="reqModalPrettyDate">Selected Date</span>
+                <span class="badge badge-home" id="reqModalVenuePref">Either</span>
+            </div>
+            <form method="POST" action="/calendar/request">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="slot_date" id="reqSlotDate">
+
+                <label for="reqClub">Opposing Club Name *</label>
+                <input type="text" id="reqClub" name="visiting_club" list="knownClubsList" placeholder="e.g. Chipping Campden" required maxlength="120" oninput="autoPopulateSecretary(this.value)" onchange="autoPopulateSecretary(this.value)">
+                <div id="reqAutoFillHint" class="autofill-hint"></div>
+                <datalist id="knownClubsList">
+                    {% for t in known_clubs %}
+                    <option value="{{ t }}"></option>
+                    {% endfor %}
+                </datalist>
+
+                <div class="form-row-2">
+                    <div>
+                        <label for="reqContact">Contact Name *</label>
+                        <input type="text" id="reqContact" name="contact_name" placeholder="Fixtures Secretary name" required maxlength="120" oninput="this.dataset.autofilled='0'">
+                    </div>
+                    <div>
+                        <label for="reqEmail">Email Address *</label>
+                        <input type="email" id="reqEmail" name="contact_email" placeholder="secretary@yourclub.uk" required maxlength="160" oninput="this.dataset.autofilled='0'">
+                    </div>
+                </div>
+
+                <div class="form-row-2">
+                    <div>
+                        <label for="reqPhone">Phone (Optional)</label>
+                        <input type="tel" id="reqPhone" name="contact_phone" maxlength="40" oninput="this.dataset.autofilled='0'">
+                    </div>
+                    <div>
+                        <label for="reqVenue">Preferred Venue *</label>
+                        <select id="reqVenue" name="preferred_venue" required onchange="toggleAwayAddressField('reqVenue', 'reqAddressWrap')">
+                            <option value="Home">At Northwick (Home for Northwick)</option>
+                            <option value="Away">At Opposing Club (Away for Northwick)</option>
+                        </select>
+                    </div>
+                </div>
+
+                <div id="reqAddressWrap" style="display:none;">
+                    <label for="reqAddress">Away Ground Address (Optional &mdash; links to Google Maps)</label>
+                    <input type="text" id="reqAddress" name="venue_address" placeholder="Club address or postcode" maxlength="300" oninput="this.dataset.autofilled='0'">
+                </div>
+
+                <div class="form-row-2">
+                    <div>
+                        <label for="reqFormat">Competition *</label>
+                        <select id="reqFormat" name="format_rinks" required>
+                            <option value="NCL" selected>NCL</option>
+                            <option value="Friendly">Friendly</option>
+                            <option value="Club">Club</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label for="reqTime">Proposed Start Time</label>
+                        <input type="time" id="reqTime" name="proposed_time" value="18:30">
+                    </div>
+                </div>
+
+                <label for="reqNotes">Notes (Teas/refreshments, dress code, alternative date)</label>
+                <textarea id="reqNotes" name="notes" rows="3" placeholder="e.g. Greys/Whites, afternoon tea after match, or happy to discuss an alternative Thursday..." maxlength="800"></textarea>
+
+                <button type="submit" class="btn-submit">📨 Submit Fixture Request</button>
+            </form>
+        </div>
+    </div>
+</div>
+
+<!-- ====================================================== -->
+<!-- MODAL 2: SECRETARY LOGIN / FIRST-RUN SETUP             -->
+<!-- ====================================================== -->
+<div class="modal-backdrop" id="secretaryAuthModal" onclick="backdropClose(event, 'secretaryAuthModal')">
+    <div class="modal-box" style="max-width:440px;">
+        <div class="modal-header">
+            <h3>{% if sec_auth.needs_setup %}🔐 Set Up Fixtures Secretary Mode{% else %}🔒 Fixtures Secretary Sign In{% endif %}</h3>
+            <button type="button" class="modal-close" onclick="closeModal('secretaryAuthModal')">&times;</button>
+        </div>
+        <div class="modal-body">
+            {% if sec_auth.needs_setup %}
+                <p style="font-size:0.86rem; color:var(--muted); margin-top:0;">
+                    No <code>FIXTURES_ADMIN_PASSWORD</code> or <code>FIXTURES_ADMIN_PIN</code> environment variable is set yet. Create your Fixtures Secretary passcode below (stored securely hashed in SQLite; setting the environment variable later overrides it).
+                </p>
+                <form method="POST" action="/secretary/setup">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <label for="setupPass">Choose Secretary Passcode / PIN (min 4 chars)</label>
+                    <input type="password" id="setupPass" name="passcode" minlength="4" required autocomplete="new-password">
+
+                    <label for="setupPassConfirm">Confirm Passcode / PIN</label>
+                    <input type="password" id="setupPassConfirm" name="confirm_passcode" minlength="4" required autocomplete="new-password">
+
+                    <button type="submit" class="btn-submit">🔐 Claim &amp; Unlock Secretary Mode</button>
+                </form>
+            {% else %}
+                <p style="font-size:0.86rem; color:var(--muted); margin-top:0;">
+                    Enter your Fixtures Secretary password or PIN to manage 2027 dates, approve visiting club requests, and edit confirmed fixtures.
+                </p>
+                <form method="POST" action="/secretary/login">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <input type="hidden" name="next_view" value="{{ active_view }}">
+                    <label for="secPassInput">Secretary Password / PIN</label>
+                    <input type="password" id="secPassInput" name="passcode" placeholder="Enter password or PIN" required autocomplete="current-password">
+                    <button type="submit" class="btn-submit">🔓 Unlock Secretary Mode</button>
+                </form>
+            {% endif %}
+        </div>
+    </div>
+</div>
+
+<!-- ====================================================== -->
+<!-- MODAL 3: SECRETARY EDIT SLOT MODAL                     -->
+<!-- ====================================================== -->
+{% if is_secretary %}
+<div class="modal-backdrop" id="editSlotModal" onclick="backdropClose(event, 'editSlotModal')">
+    <div class="modal-box">
+        <div class="modal-header">
+            <h3>✏️ Manage 2027 Calendar Slot</h3>
+            <button type="button" class="modal-close" onclick="closeModal('editSlotModal')">&times;</button>
+        </div>
+        <div class="modal-body">
+            <div class="modal-date-banner">
+                <span id="editModalPrettyDate">Date</span>
+            </div>
+            <form method="POST" action="/calendar/slot/update" id="editSlotForm">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="slot_date" id="editSlotDate">
+                <input type="hidden" name="action" id="editSlotAction" value="save">
+
+                <div class="form-row-2">
+                    <div>
+                        <label for="editState">Slot State</label>
+                        <select id="editState" name="state" onchange="updateEditModalVisibility()">
+                            {% for st in slot_states %}
+                            <option value="{{ st }}">{{ st }}</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+                    <div id="editVenuePrefWrap">
+                        <label for="editVenuePref">Venue Preference (when Available)</label>
+                        <select id="editVenuePref" name="venue_preference">
+                            {% for vp in venue_preferences %}
+                            <option value="{{ vp }}">{{ vp }}</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+                </div>
+
+                <!-- Confirmed / Match Fields -->
+                <div id="editConfirmedFields">
+                    <div class="form-row-2">
+                        <div>
+                            <label for="editOpponent">Opponent Club</label>
+                            <input type="text" id="editOpponent" name="opponent" list="knownClubsList" placeholder="Opponent name" maxlength="120" oninput="updateEditSecretaryHint(this.value)" onchange="updateEditSecretaryHint(this.value)">
+                        </div>
+                        <div>
+                            <label for="editVenue">Venue (Home / Away)</label>
+                            <select id="editVenue" name="venue" onchange="toggleAwayAddressField('editVenue', 'editAddressWrap')">
+                                <option value="Home">🏠 Home (Northwick)</option>
+                                <option value="Away">🚌 Away</option>
+                            </select>
+                        </div>
+                    </div>
+                    <div id="editAddressWrap" style="display:none;">
+                        <label for="editAddress">Away Ground Address (Links to Google Maps)</label>
+                        <input type="text" id="editAddress" name="venue_address" placeholder="Club address or postcode" maxlength="300" oninput="this.dataset.autofilled='0'">
+                    </div>
+                    <div class="form-row-2">
+                        <div>
+                            <label for="editMatchType">Competition Type</label>
+                            <select id="editMatchType" name="match_type">
+                                <option value="Friendly">🤝 Friendly</option>
+                                <option value="NCL">🏆 NCL League</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label for="editFormat">Format &amp; Rinks</label>
+                            <input type="text" id="editFormat" name="format_rinks" list="commonFormatsList" placeholder="e.g. 4 Rinks - Friendly" maxlength="120">
+                            <datalist id="commonFormatsList">
+                                {% for fmt in common_formats %}
+                                <option value="{{ fmt }}"></option>
+                                {% endfor %}
+                            </datalist>
+                        </div>
+                    </div>
+                    <div id="editSecRefHint" class="autofill-hint" style="margin-top:0;"></div>
+                </div>
+
+                <!-- Blocked / Club Event Title -->
+                <div id="editBlockedFields">
+                    <label for="editEventTitle">Event / Block Title</label>
+                    <input type="text" id="editEventTitle" name="event_title" placeholder="e.g. Green Maintenance, Club Finals Weekend, Gala" maxlength="120">
+                </div>
+
+                <div class="form-row-2">
+                    <div>
+                        <label for="editTime">Start Time</label>
+                        <input type="time" id="editTime" name="start_time">
+                    </div>
+                    <div>
+                        <label for="editPublicNotes">Public Notes (visible to visitors)</label>
+                        <input type="text" id="editPublicNotes" name="public_notes" placeholder="e.g. Whites, tea provided" maxlength="500">
+                    </div>
+                </div>
+
+                <label for="editInternalNotes">Internal Secretary Notes (private)</label>
+                <textarea id="editInternalNotes" name="internal_notes" rows="2" placeholder="Contact details, captain notes, green booking info..." maxlength="800"></textarea>
+
+                <div style="display:flex; gap:10px; flex-wrap:wrap;">
+                    <button type="submit" class="btn-submit" style="flex:1;" onclick="document.getElementById('editSlotAction').value='save'">💾 Save Slot Changes</button>
+                    <button type="submit" id="cancelFixtureBtn" class="btn-action btn-danger" style="padding:12px 16px;" onclick="document.getElementById('editSlotAction').value='cancel_fixture'">Cancel Fixture</button>
+                </div>
+            </form>
+        </div>
+    </div>
+</div>
+
+<!-- ====================================================== -->
+<!-- MODAL 4: APPROVE PENDING REQUEST MODAL                 -->
+<!-- ====================================================== -->
+<div class="modal-backdrop" id="approveModal" onclick="backdropClose(event, 'approveModal')">
+    <div class="modal-box">
+        <div class="modal-header">
+            <h3>✅ Approve Fixture Request</h3>
+            <button type="button" class="modal-close" onclick="closeModal('approveModal')">&times;</button>
+        </div>
+        <div class="modal-body">
+            <div class="modal-date-banner">
+                <span id="appPrettyDate">Date</span>
+                <span class="badge badge-target">Pending Review</span>
+            </div>
+            <div id="appContactBox" style="background:#f8fafc; border:1px solid var(--border); border-radius:8px; padding:10px 12px; font-size:0.82rem; margin-bottom:14px;"></div>
+
+            <form method="POST" id="approveForm" action="">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+
+                <div class="form-row-2">
+                    <div>
+                        <label for="appOpponent">Confirmed Opponent</label>
+                        <input type="text" id="appOpponent" name="opponent" required maxlength="120">
+                    </div>
+                    <div>
+                        <label for="appVenue">Confirmed Venue</label>
+                        <select id="appVenue" name="venue" onchange="toggleAwayAddressField('appVenue', 'appAddressWrap')">
+                            <option value="Home">🏠 Home (Northwick)</option>
+                            <option value="Away">🚌 Away</option>
+                        </select>
+                    </div>
+                </div>
+
+                <div id="appAddressWrap" style="display:none;">
+                    <label for="appAddress">Away Ground Address (Links to Google Maps)</label>
+                    <input type="text" id="appAddress" name="venue_address" placeholder="Club address or postcode" maxlength="300">
+                </div>
+
+                <div class="form-row-2">
+                    <div>
+                        <label for="appMatchType">Competition Type</label>
+                        <select id="appMatchType" name="match_type">
+                            <option value="Friendly">🤝 Friendly</option>
+                            <option value="NCL">🏆 NCL League</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label for="appFormat">Format &amp; Rinks</label>
+                        <input type="text" id="appFormat" name="format_rinks" list="commonFormatsList" maxlength="120">
+                    </div>
+                </div>
+
+                <div class="form-row-2">
+                    <div>
+                        <label for="appTime">Start Time</label>
+                        <input type="time" id="appTime" name="start_time">
+                    </div>
+                    <div>
+                        <label for="appPublicNotes">Public Notes</label>
+                        <input type="text" id="appPublicNotes" name="public_notes" placeholder="e.g. Dress code, teas" maxlength="500">
+                    </div>
+                </div>
+
+                <label for="appInternalNotes">Internal Secretary Notes</label>
+                <textarea id="appInternalNotes" name="internal_notes" rows="2" maxlength="800"></textarea>
+
+                <label style="display:flex; align-items:center; gap:8px; font-weight:600; font-size:0.84rem; margin-bottom:14px; cursor:pointer;">
+                    <input type="checkbox" name="save_secretary" value="1" checked style="width:auto; margin:0;">
+                    <span>Save / update opposing club contact in Club Secretaries directory</span>
+                </label>
+
+                <button type="submit" class="btn-submit">✅ Approve &amp; Lock In Confirmed Fixture</button>
+            </form>
+        </div>
+    </div>
+</div>
+
+<!-- ====================================================== -->
+<!-- MODAL 5: DECLINE PENDING REQUEST MODAL                 -->
+<!-- ====================================================== -->
+<div class="modal-backdrop" id="declineModal" onclick="backdropClose(event, 'declineModal')">
+    <div class="modal-box" style="max-width:440px;">
+        <div class="modal-header" style="background:linear-gradient(135deg,#991b1b,#dc2626);">
+            <h3>✕ Decline Fixture Request</h3>
+            <button type="button" class="modal-close" onclick="closeModal('declineModal')">&times;</button>
+        </div>
+        <div class="modal-body">
+            <p id="decSummary" style="font-size:0.9rem; font-weight:700; margin-top:0;"></p>
+            <form method="POST" id="declineForm" action="">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+
+                <label for="decNextState">Set Slot State After Declining</label>
+                <select id="decNextState" name="next_state" onchange="document.getElementById('decEventWrap').style.display = this.value === 'Blocked / Club Event' ? 'block' : 'none';">
+                    <option value="Available">🟢 Return to Available</option>
+                    <option value="Blocked / Club Event">⛔ Mark as Blocked / Club Event</option>
+                </select>
+
+                <div id="decEventWrap" style="display:none;">
+                    <label for="decEventTitle">Block / Event Title</label>
+                    <input type="text" id="decEventTitle" name="event_title" placeholder="e.g. Club Competition" maxlength="120">
+                </div>
+
+                <label for="decNote">Internal Reason / Note (Optional)</label>
+                <input type="text" id="decNote" name="secretary_note" placeholder="e.g. Date clash, offered alternative" maxlength="500">
+
+                <button type="submit" class="btn-action btn-danger" style="width:100%; justify-content:center; padding:12px;">Confirm Decline</button>
+            </form>
+        </div>
+    </div>
+</div>
+{% endif %}
+
+<!-- ====================================================== -->
+<!-- MODAL 6: COPY / EXPORT FIXTURE SUMMARY                 -->
+<!-- ====================================================== -->
+<div class="modal-backdrop" id="summaryModal" onclick="backdropClose(event, 'summaryModal')">
+    <div class="modal-box">
+        <div class="modal-header">
+            <h3>📋 2027 Confirmed Fixtures Summary</h3>
+            <button type="button" class="modal-close" onclick="closeModal('summaryModal')">&times;</button>
+        </div>
+        <div class="modal-body">
+            <p style="font-size:0.84rem; color:var(--muted); margin-top:0;">
+                Copy this summary to share by email or WhatsApp, or download the calendar file.
+            </p>
+            <textarea id="fixtureSummaryText" rows="10" readonly style="font-family:monospace; font-size:0.8rem; background:#f8fafc;">{{ cal_data.fixture_summary_text }}</textarea>
+            <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
+                <button type="button" class="btn-action btn-primary" onclick="copyFixtureSummary()">📋 Copy to Clipboard</button>
+                <a href="/calendar/export.txt" class="btn-action btn-secondary">📄 Download .txt</a>
+                <a href="/calendar/export.ics" class="btn-action btn-secondary">📆 Download .ics Calendar</a>
+                <span id="copyFeedback" style="font-size:0.82rem; font-weight:700; color:#166534;"></span>
+            </div>
+        </div>
+    </div>
+</div>
+
+{% if is_secretary %}
+<script type="application/json" id="clubSecretariesData">{{ club_secretaries_map | tojson }}</script>
+{% endif %}
 <script>
     document.addEventListener('DOMContentLoaded', function() {
         const dateInput = document.getElementById('match_date');
@@ -1918,8 +6312,311 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         }
     });
 
+    function openModal(id) {
+        const el = document.getElementById(id);
+        if (el) el.classList.add('open');
+    }
+
+    function closeModal(id) {
+        const el = document.getElementById(id);
+        if (el) el.classList.remove('open');
+    }
+
+    function backdropClose(evt, id) {
+        if (evt.target && evt.target.id === id) closeModal(id);
+    }
+
+    document.addEventListener('keydown', function(e) {
+        if (e.key === 'Escape') {
+            document.querySelectorAll('.modal-backdrop.open').forEach(m => m.classList.remove('open'));
+        }
+    });
+
+    function normalizeClubKeyJs(name) {
+        return (name || '')
+            .trim()
+            .toLowerCase()
+            .replace(/\s+/g, ' ')
+            .replace(/\s+(bowling\s+club|b\.?c\.?)$/, '')
+            .trim();
+    }
+
+    function getClubSecretariesMap() {
+        const el = document.getElementById('clubSecretariesData');
+        if (!el) return null;
+        try {
+            return JSON.parse(el.textContent || '{}');
+        } catch (e) {
+            return null;
+        }
+    }
+
+    function lookupSavedSecretary(clubName) {
+        const map = getClubSecretariesMap();
+        if (!map || !clubName) return null;
+        const lower = clubName.trim().toLowerCase();
+        const norm = normalizeClubKeyJs(clubName);
+        return map[lower] || (norm ? map[norm] : null) || null;
+    }
+
+    function toggleAwayAddressField(selectId, wrapId) {
+        const sel = document.getElementById(selectId);
+        const wrap = document.getElementById(wrapId);
+        if (!sel || !wrap) return;
+        wrap.style.display = (sel.value === 'Away') ? 'block' : 'none';
+    }
+
+    function autoPopulateSecretary(clubName) {
+        const contactEl = document.getElementById('reqContact');
+        const emailEl = document.getElementById('reqEmail');
+        const phoneEl = document.getElementById('reqPhone');
+        const addrEl = document.getElementById('reqAddress');
+        const hintEl = document.getElementById('reqAutoFillHint');
+        if (!contactEl || !emailEl || !phoneEl) return;
+
+        const match = lookupSavedSecretary(clubName);
+        if (match) {
+            if (!contactEl.value.trim() || contactEl.dataset.autofilled === '1') {
+                contactEl.value = match.contact_name || '';
+                contactEl.dataset.autofilled = '1';
+            }
+            if (!emailEl.value.trim() || emailEl.dataset.autofilled === '1') {
+                emailEl.value = match.contact_email || '';
+                emailEl.dataset.autofilled = '1';
+            }
+            if (!phoneEl.value.trim() || phoneEl.dataset.autofilled === '1') {
+                phoneEl.value = match.contact_phone || '';
+                phoneEl.dataset.autofilled = '1';
+            }
+            if (addrEl && (!addrEl.value.trim() || addrEl.dataset.autofilled === '1')) {
+                addrEl.value = match.address || '';
+                addrEl.dataset.autofilled = '1';
+            }
+            if (hintEl) {
+                hintEl.textContent = '✓ Auto-populated secretary details for ' + match.club_name;
+                hintEl.classList.add('visible');
+            }
+        } else {
+            if (contactEl.dataset.autofilled === '1') { contactEl.value = ''; contactEl.dataset.autofilled = '0'; }
+            if (emailEl.dataset.autofilled === '1') { emailEl.value = ''; emailEl.dataset.autofilled = '0'; }
+            if (phoneEl.dataset.autofilled === '1') { phoneEl.value = ''; phoneEl.dataset.autofilled = '0'; }
+            if (addrEl && addrEl.dataset.autofilled === '1') { addrEl.value = ''; addrEl.dataset.autofilled = '0'; }
+            if (hintEl) {
+                hintEl.textContent = '';
+                hintEl.classList.remove('visible');
+            }
+        }
+    }
+
+    function updateEditSecretaryHint(clubName) {
+        const hintEl = document.getElementById('editSecRefHint');
+        const addrEl = document.getElementById('editAddress');
+        const match = lookupSavedSecretary(clubName);
+        if (addrEl && match && match.address && (!addrEl.value.trim() || addrEl.dataset.autofilled === '1')) {
+            addrEl.value = match.address;
+            addrEl.dataset.autofilled = '1';
+        }
+        if (!hintEl) return;
+        if (match) {
+            const parts = [match.contact_name, match.contact_email, match.contact_phone, match.address].filter(Boolean);
+            hintEl.textContent = '📇 Known Club Info (' + match.club_name + '): ' + parts.join(' · ');
+            hintEl.classList.add('visible');
+        } else {
+            hintEl.textContent = '';
+            hintEl.classList.remove('visible');
+        }
+    }
+
+    function editClubSecretary(btn) {
+        const d = btn.dataset;
+        document.getElementById('secEditId').value = d.id || '';
+        document.getElementById('secClubName').value = d.club || '';
+        document.getElementById('secContactName').value = d.name || '';
+        document.getElementById('secContactEmail').value = d.email || '';
+        document.getElementById('secContactPhone').value = d.phone || '';
+        document.getElementById('secAddress').value = d.address || '';
+        document.getElementById('secNotes').value = d.notes || '';
+        document.getElementById('secFormTitle').textContent = '✏️ Edit Fixture Secretary — ' + (d.club || '');
+        document.getElementById('secSubmitBtn').textContent = '💾 Update Club Secretary';
+        document.getElementById('secFormResetBtn').style.display = 'inline-flex';
+        const card = document.getElementById('secFormCard');
+        if (card) card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+
+    function resetSecretaryForm() {
+        document.getElementById('secEditId').value = '';
+        document.getElementById('secClubName').value = '';
+        document.getElementById('secContactName').value = '';
+        document.getElementById('secContactEmail').value = '';
+        document.getElementById('secContactPhone').value = '';
+        document.getElementById('secAddress').value = '';
+        document.getElementById('secNotes').value = '';
+        document.getElementById('secFormTitle').textContent = '📇 Add / Update Club Fixture Secretary';
+        document.getElementById('secSubmitBtn').textContent = '💾 Save Club Secretary';
+        document.getElementById('secFormResetBtn').style.display = 'none';
+    }
+
+    function filterSecretariesTable(query) {
+        const q = (query || '').trim().toLowerCase();
+        document.querySelectorAll('#secretariesTable tbody tr.sec-row').forEach(function(row) {
+            const hay = row.dataset.search || '';
+            row.style.display = (!q || hay.indexOf(q) !== -1) ? '' : 'none';
+        });
+    }
+
+    function openRequestModal(btn) {
+        const slotDateStr = btn.dataset.slotDate || '';
+        document.getElementById('reqSlotDate').value = slotDateStr;
+        document.getElementById('reqModalPrettyDate').textContent = btn.dataset.prettyDate || slotDateStr;
+        const pref = btn.dataset.venuePref || 'Either';
+        document.getElementById('reqModalVenuePref').textContent = 'Northwick Prefers: ' + pref;
+
+        const venueSel = document.getElementById('reqVenue');
+        venueSel.value = (pref.indexOf('Away') !== -1) ? 'Away' : 'Home';
+        toggleAwayAddressField('reqVenue', 'reqAddressWrap');
+
+        const compSel = document.getElementById('reqFormat');
+        if (compSel) compSel.value = 'NCL';
+
+        const timeInput = document.getElementById('reqTime');
+        if (timeInput) {
+            if (/^\d{4}-\d{2}-\d{2}$/.test(slotDateStr)) {
+                const parts = slotDateStr.split('-').map(Number);
+                const dow = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2])).getUTCDay();
+                timeInput.value = (dow === 0 || dow === 6) ? '14:00' : '18:30';
+            } else {
+                timeInput.value = '18:30';
+            }
+        }
+
+        const clubInput = document.getElementById('reqClub');
+        const contactEl = document.getElementById('reqContact');
+        const emailEl = document.getElementById('reqEmail');
+        const phoneEl = document.getElementById('reqPhone');
+        const addrEl = document.getElementById('reqAddress');
+        if (contactEl) contactEl.dataset.autofilled = contactEl.value.trim() ? '0' : '1';
+        if (emailEl) emailEl.dataset.autofilled = emailEl.value.trim() ? '0' : '1';
+        if (phoneEl) phoneEl.dataset.autofilled = phoneEl.value.trim() ? '0' : '1';
+        if (addrEl) addrEl.dataset.autofilled = addrEl.value.trim() ? '0' : '1';
+        if (clubInput && clubInput.value.trim()) {
+            autoPopulateSecretary(clubInput.value);
+        } else {
+            const hintEl = document.getElementById('reqAutoFillHint');
+            if (hintEl) { hintEl.textContent = ''; hintEl.classList.remove('visible'); }
+        }
+        openModal('requestModal');
+    }
+
+    function openEditSlotModal(btn) {
+        const d = btn.dataset;
+        document.getElementById('editSlotDate').value = d.slotDate || '';
+        document.getElementById('editModalPrettyDate').textContent = d.prettyDate || d.slotDate;
+        document.getElementById('editState').value = d.state || 'Available';
+        document.getElementById('editVenuePref').value = d.venuePref || 'Either';
+        document.getElementById('editOpponent').value = d.opponent || '';
+        document.getElementById('editVenue').value = (d.venue === 'Away') ? 'Away' : 'Home';
+        const editAddrEl = document.getElementById('editAddress');
+        if (editAddrEl) {
+            editAddrEl.value = d.address || '';
+            editAddrEl.dataset.autofilled = editAddrEl.value.trim() ? '0' : '1';
+        }
+        document.getElementById('editMatchType').value = (d.matchType === 'NCL') ? 'NCL' : 'Friendly';
+        document.getElementById('editFormat').value = d.format || '';
+        document.getElementById('editTime').value = d.time || '';
+        document.getElementById('editEventTitle').value = d.eventTitle || '';
+        document.getElementById('editPublicNotes').value = d.publicNotes || '';
+        document.getElementById('editInternalNotes').value = d.internalNotes || '';
+        document.getElementById('editSlotAction').value = 'save';
+        updateEditModalVisibility();
+        toggleAwayAddressField('editVenue', 'editAddressWrap');
+        updateEditSecretaryHint(d.opponent || '');
+        openModal('editSlotModal');
+    }
+
+    function updateEditModalVisibility() {
+        const st = document.getElementById('editState').value;
+        document.getElementById('editConfirmedFields').style.display = (st === 'Confirmed' || st === 'Pending Request') ? 'block' : 'none';
+        document.getElementById('editBlockedFields').style.display = (st === 'Blocked / Club Event') ? 'block' : 'none';
+        document.getElementById('editVenuePrefWrap').style.display = (st === 'Available') ? 'block' : 'none';
+        const cancelBtn = document.getElementById('cancelFixtureBtn');
+        if (cancelBtn) cancelBtn.style.display = (st === 'Confirmed') ? 'inline-flex' : 'none';
+        toggleAwayAddressField('editVenue', 'editAddressWrap');
+    }
+
+    function openApproveModal(btn) {
+        const d = btn.dataset;
+        document.getElementById('approveForm').action = '/calendar/request/' + encodeURIComponent(d.reqId) + '/approve';
+        document.getElementById('appPrettyDate').textContent = d.prettyDate || d.slotDate;
+        document.getElementById('appOpponent').value = d.club || '';
+        document.getElementById('appVenue').value = (d.venue === 'Away') ? 'Away' : 'Home';
+        const appAddrEl = document.getElementById('appAddress');
+        if (appAddrEl) {
+            let initAddr = d.address || '';
+            if (!initAddr && d.club) {
+                const secMatch = lookupSavedSecretary(d.club);
+                if (secMatch && secMatch.address) initAddr = secMatch.address;
+            }
+            appAddrEl.value = initAddr;
+        }
+        toggleAwayAddressField('appVenue', 'appAddressWrap');
+        const fmt = d.format || '4 Rinks - Friendly';
+        document.getElementById('appFormat').value = fmt;
+        document.getElementById('appMatchType').value = (fmt.toLowerCase().indexOf('ncl') !== -1 || fmt.toLowerCase().indexOf('league') !== -1) ? 'NCL' : 'Friendly';
+        document.getElementById('appTime').value = d.time || '14:30';
+        document.getElementById('appPublicNotes').value = '';
+        document.getElementById('appInternalNotes').value = d.notes || '';
+
+        const box = document.getElementById('appContactBox');
+        box.textContent = '';
+        const lines = [
+            'Opposing Club: ' + (d.club || ''),
+            'Contact: ' + (d.contact || '') + ' | Email: ' + (d.email || '') + (d.phone ? ' | Tel: ' + d.phone : ''),
+            'Requested Venue: ' + (d.venue || 'Home') + ' | Competition: ' + fmt + (d.time ? ' | Time: ' + d.time : '')
+        ];
+        if (d.venue === 'Away' && d.address) lines.push('Away Ground Address: ' + d.address);
+        if (d.notes) lines.push('Visitor Notes: ' + d.notes);
+        lines.forEach(function(line, idx) {
+            const div = document.createElement('div');
+            div.textContent = line;
+            if (idx === 0) div.style.fontWeight = '800';
+            box.appendChild(div);
+        });
+        openModal('approveModal');
+    }
+
+    function openDeclineModal(btn) {
+        const d = btn.dataset;
+        document.getElementById('declineForm').action = '/calendar/request/' + encodeURIComponent(d.reqId) + '/decline';
+        document.getElementById('decSummary').textContent = 'Decline fixture request from ' + (d.club || '') + ' for ' + (d.prettyDate || '') + '?';
+        document.getElementById('decNextState').value = 'Available';
+        document.getElementById('decEventWrap').style.display = 'none';
+        openModal('declineModal');
+    }
+
+    function copyFixtureSummary() {
+        const ta = document.getElementById('fixtureSummaryText');
+        const fb = document.getElementById('copyFeedback');
+        if (!ta) return;
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(ta.value).then(function() {
+                fb.textContent = '✅ Copied!';
+                setTimeout(function() { fb.textContent = ''; }, 2500);
+            }).catch(function() {
+                ta.select();
+                document.execCommand('copy');
+                fb.textContent = '✅ Copied!';
+            });
+        } else {
+            ta.select();
+            document.execCommand('copy');
+            fb.textContent = '✅ Copied!';
+        }
+    }
+
     function toggleUploadBox() {
         const box = document.getElementById('uploadBox');
+        const addrBox = document.getElementById('teamAddressesBox');
+        if (addrBox) addrBox.classList.remove('active');
         if (box) {
             box.classList.toggle('active');
             if (box.classList.contains('active')) {
@@ -1928,11 +6625,99 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         }
     }
 
+    function toggleTeamAddressesBox() {
+        const box = document.getElementById('teamAddressesBox');
+        const upBox = document.getElementById('uploadBox');
+        if (upBox) upBox.classList.remove('active');
+        if (box) {
+            box.classList.toggle('active');
+            if (box.classList.contains('active')) {
+                box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+            }
+        }
+    }
+
+    function switchAddressTab(mode) {
+        const singleForm = document.getElementById('addrSingleForm');
+        const bulkForm = document.getElementById('addrBulkForm');
+        const tabSingle = document.getElementById('tabAddrSingle');
+        const tabBulk = document.getElementById('tabAddrBulk');
+        if (!singleForm || !bulkForm) return;
+        if (mode === 'single') {
+            singleForm.style.display = 'block';
+            bulkForm.style.display = 'none';
+            if (tabSingle) tabSingle.classList.add('active');
+            if (tabBulk) tabBulk.classList.remove('active');
+        } else {
+            singleForm.style.display = 'none';
+            bulkForm.style.display = 'block';
+            if (tabBulk) tabBulk.classList.add('active');
+            if (tabSingle) tabSingle.classList.remove('active');
+        }
+    }
+
+    function editTeamAddress(btn) {
+        switchAddressTab('single');
+        const clubInput = document.getElementById('teamAddrClub');
+        const addrInput = document.getElementById('teamAddrValue');
+        if (clubInput) clubInput.value = btn.dataset.club || '';
+        if (addrInput) {
+            addrInput.value = btn.dataset.address || '';
+            addrInput.focus();
+            addrInput.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+    }
+
+    function toggleDetailAddressForm() {
+        const form = document.getElementById('detailAddressForm');
+        if (!form) return;
+        const isHidden = form.style.display === 'none' || !form.style.display;
+        form.style.display = isHidden ? 'block' : 'none';
+        if (isHidden) {
+            const inp = document.getElementById('detailAwayAddrInput');
+            if (inp) inp.focus();
+        }
+    }
+
+    function toggleOldResultsBox() {
+        const box = document.getElementById('oldResultsBox');
+        if (box) {
+            box.classList.toggle('active');
+            if (box.classList.contains('active')) {
+                box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+            }
+        }
+    }
+
+    function switchOldResultsTab(mode) {
+        const singleForm = document.getElementById('oldSingleForm');
+        const bulkForm = document.getElementById('oldBulkForm');
+        const tabSingle = document.getElementById('tabOldSingle');
+        const tabBulk = document.getElementById('tabOldBulk');
+        if (!singleForm || !bulkForm) return;
+        if (mode === 'single') {
+            singleForm.style.display = 'block';
+            bulkForm.style.display = 'none';
+            if (tabSingle) tabSingle.classList.add('active');
+            if (tabBulk) tabBulk.classList.remove('active');
+        } else {
+            singleForm.style.display = 'none';
+            bulkForm.style.display = 'block';
+            if (tabBulk) tabBulk.classList.add('active');
+            if (tabSingle) tabSingle.classList.remove('active');
+        }
+    }
+
+    function openFixtureDetailFromCard(event, url) {
+        if (event && event.target && event.target.closest('a, button, input, select, textarea, form, label')) {
+            return;
+        }
+        window.location.href = url;
+    }
+
     function toggleDelete(id) {
         const form = document.getElementById('delete-form-' + id);
-        if (form) {
-            form.classList.toggle('active');
-        }
+        if (form) form.classList.toggle('active');
     }
 
     function handleOpponentChange(el) {
@@ -1972,14 +6757,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             else if (h > 0 || a > 0) { homePts += 1; awayPts += 1; }
         });
 
-        if (totalHomeShots > totalAwayShots) {
-            homePts += 2;
-        } else if (totalAwayShots > totalHomeShots) {
-            awayPts += 2;
-        } else if (totalHomeShots > 0 || totalAwayShots > 0) {
-            homePts += 1;
-            awayPts += 1;
-        }
+        if (totalHomeShots > totalAwayShots) homePts += 2;
+        else if (totalAwayShots > totalHomeShots) awayPts += 2;
+        else if (totalHomeShots > 0 || totalAwayShots > 0) { homePts += 1; awayPts += 1; }
 
         document.getElementById('previewShots').textContent = 'Northwick ' + totalHomeShots + ' – ' + totalAwayShots + ' Opponent';
         document.getElementById('previewPoints').textContent = 'Northwick ' + homePts + ' – ' + awayPts + ' Opponent (' + (homePts + awayPts) + '/10 pts)';
@@ -1989,65 +6769,38 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 </html>
 """
 
-def start_preview_bridge(from_port=3000, to_port=5000):
+# Ensure database schema and 2027 calendar slots exist when started via Gunicorn or python3 app.py
+def start_preview_server(preview_port=3000):
     """
-    Lightweight background proxy so AI Studio's port 3000 iframe preview
-    bridges seamlessly to Flask running natively on port 5000.
+    Runs a native threaded Werkzeug HTTP server on port 3000 in AI Studio preview
+    so nginx proxies directly to Flask without raw TCP socket forwarding issues.
     """
-    import socket
     import threading
+    import time
+    from werkzeug.serving import make_server
 
-    def handle_client(client_socket):
+    last_err = None
+    for _ in range(10):
         try:
-            target_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            target_socket.connect(('127.0.0.1', to_port))
-        except Exception:
-            client_socket.close()
-            return
-
-        def forward(source, destination):
-            try:
-                while True:
-                    data = source.recv(4096)
-                    if not data:
-                        break
-                    destination.sendall(data)
-            except Exception:
-                pass
-            finally:
-                try:
-                    source.close()
-                except Exception:
-                    pass
-                try:
-                    destination.close()
-                except Exception:
-                    pass
-
-        threading.Thread(target=forward, args=(client_socket, target_socket), daemon=True).start()
-        threading.Thread(target=forward, args=(target_socket, client_socket), daemon=True).start()
-
-    def bridge_server():
-        try:
-            server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            server.bind(('0.0.0.0', from_port))
-            server.listen(10)
-            while True:
-                client_sock, _ = server.accept()
-                threading.Thread(target=handle_client, args=(client_sock,), daemon=True).start()
-        except Exception:
-            pass
-
-    threading.Thread(target=bridge_server, daemon=True).start()
+            server = make_server('0.0.0.0', preview_port, app, threaded=True)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            print(f" * Preview server running on http://0.0.0.0:{preview_port}", flush=True)
+            return server
+        except OSError as exc:
+            last_err = exc
+            time.sleep(0.3)
+    raise last_err
 
 
 if __name__ == '__main__':
     init_db()
-    # Run the application on port 5000 as configured
+    _INITIALIZED_DB_PATHS.add(DB_PATH)
     port = int(os.environ.get('APP_PORT', 5000))
 
-    # Start preview bridge so AI Studio's internal Nginx proxy on port 3000 connects to Flask on port 5000
-    start_preview_bridge(from_port=3000, to_port=port)
+    # Serve directly on port 3000 in AI Studio preview (skip when running standalone in unRAID Docker)
+    if os.environ.get('DISABLE_PREVIEW_BRIDGE', '').lower() != 'true' and port != 3000:
+        start_preview_server(preview_port=3000)
 
-    app.run(host='0.0.0.0', port=port, debug=True)
+    debug_mode = os.environ.get('FLASK_DEBUG', 'false').lower() == 'true'
+    app.run(host='0.0.0.0', port=port, debug=debug_mode, threaded=True, use_reloader=False)

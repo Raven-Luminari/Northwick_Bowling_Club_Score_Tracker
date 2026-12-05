@@ -4,7 +4,8 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
-    "dev": "python3 app.py",
+    "dev": "(python3 -c 'import sys; sys.path.append(\".pydeps\"); import flask' 2>/dev/null || (DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq -o Dpkg::Options::='--force-confdef' -o Dpkg::Options::='--force-confold' python3-flask)) && python3 app.py",
+    "start": "python3 app.py",
     "build": "python3 -m py_compile app.py",
     "lint": "python3 -m py_compile app.py"
   },

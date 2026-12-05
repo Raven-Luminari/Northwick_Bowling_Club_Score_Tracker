@@ -1,0 +1,25 @@
+services:
+  northwick-bowls:
+    build: .
+    container_name: northwick-bowls
+    restart: unless-stopped
+    ports:
+      - "5000:5000"
+    volumes:
+      # Persistent unRAID appdata mount for SQLite database (scores, fixtures, 2027 calendar & requests)
+      - /mnt/user/appdata/northwick-bowls:/data
+    environment:
+      - TZ=Europe/London
+      - APP_PORT=5000
+      - DATA_DIR=/data
+      - DB_PATH=/data/ncl_bowls.db
+      - DISABLE_PREVIEW_BRIDGE=true
+      # Fixtures Secretary Mode passcode (set a strong password or PIN before exposing publicly)
+      # If left blank, you can claim a Secretary Passcode in the app UI on first run.
+      - FIXTURES_ADMIN_PASSWORD=${FIXTURES_ADMIN_PASSWORD:-}
+      # Optional alternative PIN env var if preferred over FIXTURES_ADMIN_PASSWORD:
+      # - FIXTURES_ADMIN_PIN=${FIXTURES_ADMIN_PIN:-}
+      # Optional Club PIN for quick match score recording outside Secretary Mode:
+      - CLUB_PIN=${CLUB_PIN:-}
+      # Optional stable session signing key (generate with: python3 -c "import secrets; print(secrets.token_hex(32))")
+      - SECRET_KEY=${SECRET_KEY:-}
