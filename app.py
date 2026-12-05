@@ -3018,19 +3018,19 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             --ncl-bg: #dbeafe;
             --friendly-color: #7c2d12;
             --friendly-bg: #ffedd5;
-            /* 2027 Calendar Slot States */
-            --slot-avail-bg: #ecfdf5;
-            --slot-avail-border: #6ee7b7;
-            --slot-avail-text: #065f46;
-            --slot-pend-bg: #fffbeb;
-            --slot-pend-border: #fcd34d;
-            --slot-pend-text: #92400e;
-            --slot-conf-bg: #f0fdf4;
-            --slot-conf-border: #15803d;
-            --slot-conf-text: #0b4628;
-            --slot-block-bg: #f1f5f9;
-            --slot-block-border: #cbd5e1;
-            --slot-block-text: #475569;
+            /* 2027 Calendar Slot States - High-Contrast 4-Colour Scheme */
+            --slot-avail-bg: #dcfce7;
+            --slot-avail-border: #16a34a;
+            --slot-avail-text: #14532d;
+            --slot-pend-bg: #fef3c7;
+            --slot-pend-border: #d97706;
+            --slot-pend-text: #78350f;
+            --slot-conf-bg: #dbeafe;
+            --slot-conf-border: #1d4ed8;
+            --slot-conf-text: #1e3a8a;
+            --slot-block-bg: #fee2e2;
+            --slot-block-border: #dc2626;
+            --slot-block-text: #7f1d1d;
         }
         * { box-sizing: border-box; }
         body {
@@ -3311,10 +3311,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             font-weight: 800;
             white-space: nowrap;
         }
-        .state-available { background: var(--slot-avail-bg); color: var(--slot-avail-text); border: 1px solid var(--slot-avail-border); }
-        .state-pending { background: var(--slot-pend-bg); color: var(--slot-pend-text); border: 1px solid var(--slot-pend-border); }
-        .state-confirmed { background: var(--primary); color: #ffffff; border: 1px solid var(--primary); }
-        .state-blocked { background: var(--slot-block-bg); color: var(--slot-block-text); border: 1px solid var(--slot-block-border); }
+        .state-available { background: #15803d; color: #ffffff; border: 1px solid #15803d; }
+        .state-pending { background: #d97706; color: #ffffff; border: 1px solid #b45309; }
+        .state-confirmed { background: #1d4ed8; color: #ffffff; border: 1px solid #1e40af; }
+        .state-blocked { background: #dc2626; color: #ffffff; border: 1px solid #b91c1c; }
 
         /* 2027 Legend & Filters */
         .legend-bar {
@@ -3406,19 +3406,35 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         .month-section-header:first-of-type { margin-top: 4px; }
 
         .slot-card {
-            border: 1px solid var(--border);
-            border-left: 5px solid var(--border);
+            border: 1.5px solid var(--border);
+            border-left: 7px solid var(--border);
             border-radius: 12px;
             padding: 12px 14px;
             margin-bottom: 10px;
             background: #ffffff;
             transition: box-shadow 0.15s, border-color 0.15s;
         }
-        .slot-card:hover { box-shadow: 0 3px 10px rgba(0,0,0,0.06); }
-        .slot-card.is-available { border-left-color: #10b981; background: #fcfffd; }
-        .slot-card.is-pending { border-left-color: #f59e0b; background: #fffdf5; }
-        .slot-card.is-confirmed { border-left-color: var(--primary); background: #f7fcf9; }
-        .slot-card.is-blocked { border-left-color: #94a3b8; background: #f8fafc; }
+        .slot-card:hover { box-shadow: 0 4px 12px rgba(0,0,0,0.09); }
+        .slot-card.is-available {
+            background: #dcfce7;
+            border-color: #4ade80;
+            border-left-color: #15803d;
+        }
+        .slot-card.is-pending {
+            background: #fef3c7;
+            border-color: #f59e0b;
+            border-left-color: #b45309;
+        }
+        .slot-card.is-confirmed {
+            background: #dbeafe;
+            border-color: #60a5fa;
+            border-left-color: #1d4ed8;
+        }
+        .slot-card.is-blocked {
+            background: #fee2e2;
+            border-color: #f87171;
+            border-left-color: #b91c1c;
+        }
 
         .slot-main {
             display: flex;
@@ -3450,6 +3466,30 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             color: #ffffff;
             border-color: #0b4628;
         }
+        .slot-card.is-available .slot-day-box {
+            background: #15803d;
+            color: #ffffff;
+            border-color: #166534;
+        }
+        .slot-card.is-pending .slot-day-box {
+            background: #d97706;
+            color: #ffffff;
+            border-color: #b45309;
+        }
+        .slot-card.is-confirmed .slot-day-box {
+            background: #1d4ed8;
+            color: #ffffff;
+            border-color: #1e40af;
+        }
+        .slot-card.is-blocked .slot-day-box {
+            background: #b91c1c;
+            color: #ffffff;
+            border-color: #991b1b;
+        }
+        .slot-card.is-available .slot-meta { color: #14532d; }
+        .slot-card.is-pending .slot-meta { color: #78350f; }
+        .slot-card.is-confirmed .slot-meta { color: #1e3a8a; }
+        .slot-card.is-blocked .slot-meta { color: #7f1d1d; }
         .slot-day-dow {
             font-size: 0.68rem;
             font-weight: 800;
@@ -3726,10 +3766,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             transform: translateY(-2px);
             box-shadow: 0 4px 10px rgba(0,0,0,0.08);
         }
-        .cal-cell.state-available { background: var(--slot-avail-bg); border-color: var(--slot-avail-border); }
-        .cal-cell.state-pending { background: var(--slot-pend-bg); border-color: var(--slot-pend-border); }
-        .cal-cell.state-confirmed { background: #e8f5ed; border-color: var(--primary); border-width: 2px; }
-        .cal-cell.state-blocked { background: #f8fafc; border-color: #e2e8f0; }
+        .cal-cell.state-available { background: var(--slot-avail-bg); border-color: var(--slot-avail-border); border-width: 2px; }
+        .cal-cell.state-pending { background: var(--slot-pend-bg); border-color: var(--slot-pend-border); border-width: 2px; }
+        .cal-cell.state-confirmed { background: var(--slot-conf-bg); border-color: var(--slot-conf-border); border-width: 2px; }
+        .cal-cell.state-blocked { background: var(--slot-block-bg); border-color: var(--slot-block-border); border-width: 2px; }
         .cal-cell-top {
             display: flex;
             align-items: center;
@@ -4717,10 +4757,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                                                 <span style="color:var(--slot-pend-text);">{% if pend_club %}{{ pend_club }}{% else %}Pending{% endif %}</span>
                                                 <div class="cal-cell-sub">{{ s.short_date }}{% if pend_time %} &bull; {{ pend_time }}{% endif %}</div>
                                             {% elif s.state == 'Confirmed' %}
-                                                <span style="color:var(--primary);">vs {{ s.opponent }}</span>
-                                                <div class="cal-cell-sub">{{ s.venue }} {{ s.start_time }}</div>
+                                                <span style="color:var(--slot-conf-text);">vs {{ s.opponent }}</span>
+                                                <div class="cal-cell-sub" style="color:var(--slot-conf-text);">{{ s.venue }} {{ s.start_time }}</div>
                                             {% else %}
-                                                <span style="color:var(--muted); font-weight:600;">{{ s.event_title or 'Blocked' }}</span>
+                                                <span style="color:var(--slot-block-text); font-weight:700;">{{ s.event_title or 'Blocked' }}</span>
                                             {% endif %}
                                         </div>
                                     </div>
