@@ -455,6 +455,8 @@ def init_db():
         cursor.execute("ALTER TABLE fixtures ADD COLUMN calendar_date TEXT DEFAULT ''")
     if 'venue_address' not in fixture_cols:
         cursor.execute("ALTER TABLE fixtures ADD COLUMN venue_address TEXT DEFAULT ''")
+    if 'notes' not in fixture_cols:
+        cursor.execute("ALTER TABLE fixtures ADD COLUMN notes TEXT DEFAULT ''")
 
     slot_cols = [row[1] for row in cursor.execute('PRAGMA table_info(calendar_slots)').fetchall()]
     if 'venue_address' not in slot_cols:
@@ -479,6 +481,11 @@ def init_db():
         SET state = 'Club Event'
         WHERE state = 'Blocked / Club Event'
     ''')
+    # Unify legacy Competition 'Club' into canonical 'Club Event'
+    cursor.execute("UPDATE fixtures SET match_type = 'Club Event' WHERE match_type = 'Club'")
+    cursor.execute("UPDATE calendar_slots SET match_type = 'Club Event' WHERE match_type = 'Club'")
+    cursor.execute("UPDATE fixture_requests SET format_rinks = 'Club Event' WHERE format_rinks = 'Club'")
+    cursor.execute("UPDATE historical_results SET match_type = 'Club Event' WHERE match_type = 'Club'")
 
     req_cols = [row[1] for row in cursor.execute('PRAGMA table_info(fixture_requests)').fetchall()]
     if 'venue_address' not in req_cols:
@@ -489,6 +496,22 @@ def init_db():
         cursor.execute("ALTER TABLE club_secretaries ADD COLUMN address TEXT NOT NULL DEFAULT ''")
 
     seed_2027_calendar(conn)
+
+    # Remove any accidental Club Event titles from club_secretaries (if not a known opponent team)
+    opp_lower = {t.strip().lower() for t in OPPONENT_TEAMS if t.strip()}
+    real_fix_rows = cursor.execute(
+        "SELECT DISTINCT opponent FROM fixtures WHERE match_type NOT IN ('Club', 'Club Event') AND TRIM(COALESCE(opponent, '')) != ''"
+    ).fetchall()
+    for rr in real_fix_rows:
+        opp_lower.add(rr['opponent'].strip().lower())
+    ce_rows = cursor.execute(
+        "SELECT DISTINCT opponent AS nm FROM fixtures WHERE match_type IN ('Club', 'Club Event') AND TRIM(COALESCE(opponent, '')) != '' "
+        "UNION SELECT DISTINCT event_title AS nm FROM calendar_slots WHERE state = 'Club Event' AND TRIM(COALESCE(event_title, '')) != ''"
+    ).fetchall()
+    for ce in ce_rows:
+        ce_name = (ce['nm'] or '').strip()
+        if ce_name and ce_name.lower() not in opp_lower:
+            cursor.execute('DELETE FROM club_secretaries WHERE club_name = ? COLLATE NOCASE', (ce_name,))
 
     conn.commit()
     conn.close()
@@ -537,10 +560,31 @@ def resolve_away_address(explicit_address: str, club_name: str, addr_map: dict) 
     return addr_map.get(lower) or (addr_map.get(norm) if norm else '') or ''
 
 
+def get_club_event_only_names(conn) -> set:
+    """Returns lowercase names that belong exclusively to Club Events (never opposing clubs)."""
+    real_clubs = {t.strip().lower() for t in OPPONENT_TEAMS if t.strip()}
+    for r in conn.execute(
+        "SELECT DISTINCT opponent FROM fixtures WHERE match_type NOT IN ('Club', 'Club Event') AND TRIM(COALESCE(opponent, '')) != ''"
+    ).fetchall():
+        real_clubs.add(r['opponent'].strip().lower())
+    event_names = set()
+    for r in conn.execute(
+        "SELECT DISTINCT opponent AS nm FROM fixtures WHERE match_type IN ('Club', 'Club Event') AND TRIM(COALESCE(opponent, '')) != '' "
+        "UNION SELECT DISTINCT event_title AS nm FROM calendar_slots WHERE state = 'Club Event' AND TRIM(COALESCE(event_title, '')) != ''"
+    ).fetchall():
+        nm = (r['nm'] or '').strip().lower()
+        if nm and nm not in real_clubs:
+            event_names.add(nm)
+    return event_names
+
+
 def get_club_addresses_list(conn) -> list:
     """Returns sorted list of known teams with public ground address & Maps URL (no personal secretary PII)."""
+    ce_names = get_club_event_only_names(conn)
     sec_rows = conn.execute('SELECT club_name, address FROM club_secretaries').fetchall()
-    fix_rows = conn.execute("SELECT DISTINCT opponent FROM fixtures WHERE TRIM(COALESCE(opponent, '')) != ''").fetchall()
+    fix_rows = conn.execute(
+        "SELECT DISTINCT opponent FROM fixtures WHERE TRIM(COALESCE(opponent, '')) != '' AND match_type NOT IN ('Club', 'Club Event')"
+    ).fetchall()
     clubs = {}
     for name in OPPONENT_TEAMS:
         clean = (name or '').strip()
@@ -548,11 +592,11 @@ def get_club_addresses_list(conn) -> list:
             clubs[clean.lower()] = {'club_name': clean, 'address': ''}
     for r in fix_rows:
         clean = (r['opponent'] or '').strip()
-        if clean and clean.lower() not in clubs:
+        if clean and clean.lower() not in clubs and clean.lower() not in ce_names:
             clubs[clean.lower()] = {'club_name': clean, 'address': ''}
     for r in sec_rows:
         clean = (r['club_name'] or '').strip()
-        if not clean:
+        if not clean or clean.lower() in ce_names:
             continue
         addr = (r['address'] or '').strip()
         clubs[clean.lower()] = {'club_name': clean, 'address': addr}
@@ -635,6 +679,7 @@ def parse_team_addresses_text(raw_text: str) -> list:
 
 
 def get_club_secretaries(conn) -> list:
+    ce_names = get_club_event_only_names(conn)
     rows = conn.execute('''
         SELECT id, club_name, contact_name, contact_email, contact_phone, address, notes, updated_at
         FROM club_secretaries
@@ -643,6 +688,8 @@ def get_club_secretaries(conn) -> list:
     result = []
     for r in rows:
         d = dict(r)
+        if (d.get('club_name') or '').strip().lower() in ce_names:
+            continue
         d['address'] = (d.get('address') or '').strip()
         d['maps_url'] = build_google_maps_url(d['address'])
         d['has_details'] = bool(d['contact_name'] or d['contact_email'] or d['contact_phone'] or d['address'])
@@ -651,12 +698,13 @@ def get_club_secretaries(conn) -> list:
 
 
 def get_known_club_names(conn) -> list:
-    """Returns sorted club names only (no personal contact info) for public dropdown suggestions."""
+    """Returns sorted opposing club names only (excluding Club Events and personal contact info) for dropdowns."""
+    ce_names = get_club_event_only_names(conn)
     rows = conn.execute('SELECT club_name FROM club_secretaries').fetchall()
     seen = {}
     for name in list(OPPONENT_TEAMS) + [r['club_name'] for r in rows]:
         clean = (name or '').strip()
-        if clean and clean.lower() not in seen:
+        if clean and clean.lower() not in ce_names and clean.lower() not in seen:
             seen[clean.lower()] = clean
     return sorted(seen.values(), key=lambda s: s.lower())
 
@@ -764,7 +812,7 @@ def parse_fixtures_text(raw_text):
                 venue = 'Home'
 
             if match_type.lower() in ('c', 'ce', 'club', 'club event', 'event'):
-                match_type = 'Club'
+                match_type = 'Club Event'
             elif match_type.lower() in ('f', 'friendly', 'friendlies', 'fr'):
                 match_type = 'Friendly'
             else:
@@ -896,8 +944,8 @@ def parse_historical_results_text(raw_text: str):
             elif cand in ('f', 'friendly', 'friendlies', 'fr'):
                 match_type = 'Friendly'
                 idx += 1
-            elif cand in ('c', 'club', 'comp', 'competition'):
-                match_type = 'Club'
+            elif cand in ('c', 'ce', 'club', 'club event', 'comp', 'competition'):
+                match_type = 'Club Event'
                 idx += 1
 
         nw_shots = None
@@ -1104,7 +1152,7 @@ def get_head_to_head_history(conn, opponent: str, exclude_match_id=None):
 
 
 def get_fixture_detail(conn, fixture_id: int):
-    """Fetches a single fixture with linked scorecard, calendar metadata, and away Maps info."""
+    """Fetches a single fixture with linked scorecard, calendar metadata, event notes, and Maps info."""
     row = conn.execute('''
         SELECT
             f.id as fixture_id,
@@ -1116,6 +1164,7 @@ def get_fixture_detail(conn, fixture_id: int):
             f.format_rinks,
             f.calendar_date,
             f.venue_address,
+            f.notes,
             m.id as match_id,
             m.rink1_home, m.rink1_away,
             m.rink2_home, m.rink2_away,
@@ -1137,10 +1186,13 @@ def get_fixture_detail(conn, fixture_id: int):
 
     d = dict(row)
     addr_map = get_club_addresses_map(conn)
+    if d.get('match_type') == 'Club':
+        d['match_type'] = 'Club Event'
     if not d.get('start_time') and d.get('cal_start_time'):
         d['start_time'] = d['cal_start_time']
     if not d.get('format_rinks') and d.get('cal_format_rinks'):
         d['format_rinks'] = d['cal_format_rinks']
+    d['display_notes'] = ((d.get('notes') or '').strip() or (d.get('cal_public_notes') or '').strip())
 
     # Pretty date formatting
     try:
@@ -1249,7 +1301,7 @@ def get_season_stats(conn):
 
 def get_fixtures_with_results(conn):
     """
-    Returns fixtures ordered by date, joined with any corresponding match record.
+    Returns fixtures ordered by date, joined with any corresponding match record and calendar notes.
     """
     addr_map = get_club_addresses_map(conn)
     query = '''
@@ -1263,6 +1315,8 @@ def get_fixtures_with_results(conn):
             f.format_rinks,
             f.calendar_date,
             f.venue_address,
+            f.notes,
+            cs.public_notes as cal_public_notes,
             m.id as match_id,
             m.home_points,
             m.away_points,
@@ -1270,13 +1324,21 @@ def get_fixtures_with_results(conn):
             (m.rink1_away + m.rink2_away + m.rink3_away + m.rink4_away) as agg_away
         FROM fixtures f
         LEFT JOIN matches m ON (f.match_id = m.id OR (f.fixture_date = m.match_date AND f.opponent = m.opponent))
+        LEFT JOIN calendar_slots cs ON (cs.fixture_id = f.id OR (f.calendar_date != '' AND cs.slot_date = f.calendar_date))
         ORDER BY f.fixture_date ASC, f.id ASC
     '''
     rows = conn.execute(query).fetchall()
 
     fixtures_list = []
+    seen_fids = set()
     for r in rows:
         d = dict(r)
+        if d['fixture_id'] in seen_fids:
+            continue
+        seen_fids.add(d['fixture_id'])
+        if d.get('match_type') == 'Club':
+            d['match_type'] = 'Club Event'
+        d['display_notes'] = ((d.get('notes') or '').strip() or (d.get('cal_public_notes') or '').strip())
         if d.get('venue') == 'Away':
             resolved_addr = resolve_away_address(d.get('venue_address', ''), d.get('opponent', ''), addr_map)
             d['venue_address'] = resolved_addr
@@ -1309,26 +1371,34 @@ def get_fixtures_with_results(conn):
 
 
 def infer_match_type(format_rinks: str, explicit_type: str = '') -> str:
-    if explicit_type in ('NCL', 'Friendly', 'Club'):
+    if explicit_type in ('Club', 'Club Event'):
+        return 'Club Event'
+    if explicit_type in ('NCL', 'Friendly'):
         return explicit_type
     if format_rinks:
         fl = format_rinks.lower()
         if 'club' in fl:
-            return 'Club'
+            return 'Club Event'
         if 'ncl' in fl or 'league' in fl:
             return 'NCL'
     return 'Friendly'
 
 
-def sync_confirmed_slot_to_fixtures(conn, slot_date: str, opponent: str, venue: str, match_type: str, start_time: str = '', format_rinks: str = '', venue_address: str = ''):
+def sync_confirmed_slot_to_fixtures(conn, slot_date: str, opponent: str, venue: str, match_type: str, start_time: str = '', format_rinks: str = '', venue_address: str = '', notes: str = ''):
     """
     Ensures a Confirmed fixture or Club Event 2027 calendar slot has a linked record in the fixtures table.
     """
     cursor = conn.cursor()
     slot = cursor.execute('SELECT fixture_id, match_id FROM calendar_slots WHERE slot_date = ?', (slot_date,)).fetchone()
     norm_venue = 'Away' if venue == 'Away' else 'Home'
-    norm_type = match_type if match_type in ('NCL', 'Friendly', 'Club') else 'Friendly'
+    if match_type in ('Club', 'Club Event'):
+        norm_type = 'Club Event'
+    elif match_type in ('NCL', 'Friendly'):
+        norm_type = match_type
+    else:
+        norm_type = 'Friendly'
     norm_addr = (venue_address or '').strip()[:300] if norm_venue == 'Away' else ''
+    norm_notes = (notes or '').strip()[:500]
 
     existing_fixture_id = slot['fixture_id'] if slot else None
     if existing_fixture_id:
@@ -1336,9 +1406,9 @@ def sync_confirmed_slot_to_fixtures(conn, slot_date: str, opponent: str, venue: 
         if existing_row:
             cursor.execute('''
                 UPDATE fixtures
-                SET fixture_date = ?, opponent = ?, venue = ?, match_type = ?, start_time = ?, format_rinks = ?, calendar_date = ?, venue_address = ?
+                SET fixture_date = ?, opponent = ?, venue = ?, match_type = ?, start_time = ?, format_rinks = ?, calendar_date = ?, venue_address = ?, notes = ?
                 WHERE id = ?
-            ''', (slot_date, opponent, norm_venue, norm_type, start_time, format_rinks, slot_date, norm_addr, existing_fixture_id))
+            ''', (slot_date, opponent, norm_venue, norm_type, start_time, format_rinks, slot_date, norm_addr, norm_notes, existing_fixture_id))
             return existing_fixture_id
 
     # Check if an identical fixture already exists
@@ -1350,14 +1420,14 @@ def sync_confirmed_slot_to_fixtures(conn, slot_date: str, opponent: str, venue: 
         fid = matched_fix['id']
         cursor.execute('''
             UPDATE fixtures
-            SET opponent = ?, venue = ?, match_type = ?, start_time = ?, format_rinks = ?, calendar_date = ?, venue_address = ?
+            SET opponent = ?, venue = ?, match_type = ?, start_time = ?, format_rinks = ?, calendar_date = ?, venue_address = ?, notes = ?
             WHERE id = ?
-        ''', (opponent, norm_venue, norm_type, start_time, format_rinks, slot_date, norm_addr, fid))
+        ''', (opponent, norm_venue, norm_type, start_time, format_rinks, slot_date, norm_addr, norm_notes, fid))
     else:
         cursor.execute('''
-            INSERT INTO fixtures (fixture_date, opponent, venue, match_type, start_time, format_rinks, calendar_date, venue_address)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        ''', (slot_date, opponent, norm_venue, norm_type, start_time, format_rinks, slot_date, norm_addr))
+            INSERT INTO fixtures (fixture_date, opponent, venue, match_type, start_time, format_rinks, calendar_date, venue_address, notes)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ''', (slot_date, opponent, norm_venue, norm_type, start_time, format_rinks, slot_date, norm_addr, norm_notes))
         fid = cursor.lastrowid
 
     cursor.execute('UPDATE calendar_slots SET fixture_id = ? WHERE slot_date = ?', (fid, slot_date))
@@ -1740,7 +1810,7 @@ def index():
         ncl_total = ncl_played
         ncl_remaining = 0
 
-    match_fixtures = [f for f in fixtures if f.get('match_type') != 'Club']
+    match_fixtures = [f for f in fixtures if f.get('match_type') not in ('Club', 'Club Event')]
     total_fixtures = len(match_fixtures)
     played_matches = stats['played']
     total_season_matches = max(total_fixtures, played_matches) if total_fixtures > 0 else played_matches
@@ -1755,6 +1825,7 @@ def index():
 
     cal_data = get_calendar_2027_data(conn, cal_month, cal_dow, cal_state, sec_mode)
     known_clubs = get_known_club_names(conn)
+    club_addresses_map = get_club_addresses_map(conn)
     club_secretaries = []
     club_secretaries_map = {}
     secretaries_filled_count = 0
@@ -1796,6 +1867,7 @@ def index():
         matches=matches,
         historical_results=historical_results,
         club_addresses=club_addresses,
+        club_addresses_map=club_addresses_map,
         open_addresses=(sec_mode and (request.args.get('team_details', '') == '1' or request.args.get('addresses', '') == '1')),
         open_import_old=(request.args.get('import_old', '') == '1'),
         fixtures=fixtures,
@@ -1848,6 +1920,7 @@ def fixture_detail_view(fixture_id):
     sec_auth = secretary_auth_status(conn)
     cal_data = get_calendar_2027_data(conn, 'all', 'target', 'all', sec_mode)
     known_clubs = get_known_club_names(conn)
+    club_addresses_map = get_club_addresses_map(conn)
     has_club_pin_or_sec = bool(get_env_club_pin() or sec_auth['configured'])
     conn.close()
 
@@ -1858,6 +1931,7 @@ def fixture_detail_view(fixture_id):
         matches=[],
         historical_results=[],
         club_addresses=[],
+        club_addresses_map=club_addresses_map,
         open_addresses=False,
         open_import_old=(request.args.get('import_old', '') == '1'),
         fixtures=[],
@@ -1888,6 +1962,44 @@ def fixture_detail_view(fixture_id):
     )
 
 
+@app.route('/fixture/<int:fixture_id>/notes', methods=['POST'])
+def save_fixture_notes(fixture_id):
+    next_url = _safe_local_next_url(request.form.get('next_url', ''), f'/fixture/{fixture_id}')
+    if not verify_csrf_and_origin():
+        flash('Session expired or invalid form submission. Please try again.', 'error')
+        return redirect(next_url)
+
+    conn = get_db()
+    pin = request.form.get('pin', '').strip()
+    if not verify_club_or_secretary_pin(conn, pin):
+        conn.close()
+        flash('Incorrect Club PIN (or sign into Secretary Mode). Cannot update event notes.', 'error')
+        return redirect(next_url)
+
+    row = conn.execute('SELECT id, calendar_date FROM fixtures WHERE id = ?', (fixture_id,)).fetchone()
+    if not row:
+        conn.close()
+        flash('Fixture not found.', 'error')
+        return redirect(url_for('index', view='fixtures'))
+
+    notes = request.form.get('notes', '').strip()[:500]
+    conn.execute('UPDATE fixtures SET notes = ? WHERE id = ?', (notes, fixture_id))
+    if row['calendar_date']:
+        conn.execute(
+            'UPDATE calendar_slots SET public_notes = ?, updated_at = CURRENT_TIMESTAMP WHERE fixture_id = ? OR slot_date = ?',
+            (notes, fixture_id, row['calendar_date'])
+        )
+    else:
+        conn.execute(
+            'UPDATE calendar_slots SET public_notes = ?, updated_at = CURRENT_TIMESTAMP WHERE fixture_id = ?',
+            (notes, fixture_id)
+        )
+    conn.commit()
+    conn.close()
+    flash('Event notes saved.' if notes else 'Event notes cleared.', 'success')
+    return redirect(next_url)
+
+
 @app.route('/clubs/address/save', methods=['POST'])
 def save_team_address():
     next_url = _safe_local_next_url(request.form.get('next_url', ''), '/?view=fixtures&addresses=1')
@@ -1911,18 +2023,24 @@ def save_team_address():
         flash('Please enter a team or club name.', 'error')
         return redirect(next_url)
 
-    upsert_club_address_only(conn, club_name, address)
-
+    is_club_event_fix = False
+    fix_row = None
     if fixture_id_raw.isdigit():
         fid = int(fixture_id_raw)
-        row = conn.execute('SELECT id, venue, calendar_date FROM fixtures WHERE id = ?', (fid,)).fetchone()
-        if row and row['venue'] == 'Away':
-            conn.execute('UPDATE fixtures SET venue_address = ? WHERE id = ?', (address, fid))
-            if row['calendar_date']:
-                conn.execute(
-                    "UPDATE calendar_slots SET venue_address = ?, updated_at = CURRENT_TIMESTAMP WHERE slot_date = ? AND venue = 'Away'",
-                    (address, row['calendar_date'])
-                )
+        fix_row = conn.execute('SELECT id, venue, match_type, calendar_date FROM fixtures WHERE id = ?', (fid,)).fetchone()
+        if fix_row and fix_row['match_type'] in ('Club', 'Club Event'):
+            is_club_event_fix = True
+
+    if not is_club_event_fix:
+        upsert_club_address_only(conn, club_name, address)
+
+    if fix_row and fix_row['venue'] == 'Away':
+        conn.execute('UPDATE fixtures SET venue_address = ? WHERE id = ?', (address, fix_row['id']))
+        if fix_row['calendar_date']:
+            conn.execute(
+                "UPDATE calendar_slots SET venue_address = ?, updated_at = CURRENT_TIMESTAMP WHERE slot_date = ? AND venue = 'Away'",
+                (address, fix_row['calendar_date'])
+            )
 
     conn.commit()
     conn.close()
@@ -2008,7 +2126,9 @@ def import_historical_results():
         opponent = request.form.get('opponent', '').strip()[:120]
         venue = 'Away' if request.form.get('venue', 'Home').strip() == 'Away' else 'Home'
         match_type = request.form.get('match_type', 'NCL').strip()
-        if match_type not in ('NCL', 'Friendly', 'Club'):
+        if match_type in ('Club', 'Club Event'):
+            match_type = 'Club Event'
+        elif match_type not in ('NCL', 'Friendly'):
             match_type = 'NCL'
         nw_shots = _parse_optional_int(request.form.get('northwick_shots', ''))
         opp_shots = _parse_optional_int(request.form.get('opponent_shots', ''))
@@ -2289,7 +2409,9 @@ def submit_fixture_request():
     if preferred_venue != 'Away':
         venue_address = ''
 
-    if format_rinks not in ('NCL', 'Friendly', 'Club'):
+    if format_rinks in ('Club', 'Club Event'):
+        format_rinks = 'Club Event'
+    elif format_rinks not in ('NCL', 'Friendly'):
         format_rinks = 'NCL'
 
     if not proposed_time:
@@ -2298,6 +2420,9 @@ def submit_fixture_request():
 
     conn = get_db()
     try:
+        if preferred_venue == 'Away' and not venue_address and format_rinks != 'Club Event':
+            addr_map = get_club_addresses_map(conn)
+            venue_address = resolve_away_address('', visiting_club, addr_map)
         cursor = conn.cursor()
         cursor.execute('BEGIN IMMEDIATE')
         slot = cursor.execute(
@@ -2377,7 +2502,9 @@ def update_calendar_slot():
     if venue not in ('Home', 'Away', 'Flexible', ''):
         venue = 'Home'
     match_type = request.form.get('match_type', 'Friendly').strip()
-    if match_type not in ('NCL', 'Friendly', 'Club'):
+    if match_type in ('Club', 'Club Event'):
+        match_type = 'Club Event'
+    elif match_type not in ('NCL', 'Friendly'):
         match_type = 'Friendly'
 
     format_rinks = request.form.get('format_rinks', '').strip()[:120]
@@ -2386,6 +2513,12 @@ def update_calendar_slot():
     venue_address = request.form.get('venue_address', '').strip()[:300]
     public_notes = request.form.get('public_notes', '').strip()[:500]
     internal_notes = request.form.get('internal_notes', '').strip()[:800]
+
+    # Unify Competition 'Club Event' with Slot State 'Club Event'
+    if state == 'Confirmed' and match_type == 'Club Event':
+        state = 'Club Event'
+        if not event_title:
+            event_title = opponent or 'Club Event'
 
     conn = get_db()
     cursor = conn.cursor()
@@ -2444,6 +2577,8 @@ def update_calendar_slot():
             return redirect(url_for('index', view='calendar', month=str(parsed_date.month)))
         eff_venue = venue if venue in ('Home', 'Away') else 'Home'
         eff_addr = venue_address if eff_venue == 'Away' else ''
+        if eff_venue == 'Away' and not eff_addr:
+            eff_addr = resolve_away_address('', opponent, get_club_addresses_map(conn))
         cursor.execute('''
             UPDATE calendar_slots
             SET state = 'Confirmed',
@@ -2465,8 +2600,8 @@ def update_calendar_slot():
             venue_preference, opponent, eff_venue, eff_addr, match_type,
             format_rinks, start_time, public_notes, internal_notes, slot_date
         ))
-        sync_confirmed_slot_to_fixtures(conn, slot_date, opponent, eff_venue, match_type, start_time, format_rinks, eff_addr)
-        if eff_venue == 'Away' and eff_addr:
+        sync_confirmed_slot_to_fixtures(conn, slot_date, opponent, eff_venue, match_type, start_time, format_rinks, eff_addr, notes=public_notes)
+        if eff_venue == 'Away' and eff_addr and match_type not in ('Club', 'Club Event'):
             upsert_club_secretary(conn, opponent, '', '', '', address=eff_addr, overwrite_blank=False)
     elif state == 'Available':
         unlink_unplayed_fixture_for_slot(conn, slot_date)
@@ -2497,7 +2632,7 @@ def update_calendar_slot():
                 opponent = '',
                 venue = 'Home',
                 venue_address = '',
-                match_type = 'Club',
+                match_type = 'Club Event',
                 format_rinks = '',
                 start_time = ?,
                 event_title = ?,
@@ -2507,7 +2642,7 @@ def update_calendar_slot():
                 updated_at = CURRENT_TIMESTAMP
             WHERE slot_date = ?
         ''', (venue_preference, start_time, clean_title, public_notes, internal_notes, slot_date))
-        sync_confirmed_slot_to_fixtures(conn, slot_date, clean_title, 'Home', 'Club', start_time, '', '')
+        sync_confirmed_slot_to_fixtures(conn, slot_date, clean_title, 'Home', 'Club Event', start_time, '', '', notes=public_notes)
     elif state == 'Blocked':
         unlink_unplayed_fixture_for_slot(conn, slot_date)
         cursor.execute('''
@@ -2664,41 +2799,67 @@ def approve_fixture_request(req_id):
         WHERE id = ?
     ''', (internal_notes, req_id))
 
-    cursor.execute('''
-        UPDATE calendar_slots
-        SET state = 'Confirmed',
-            is_visible = 1,
-            opponent = ?,
-            venue = ?,
-            venue_address = ?,
-            match_type = ?,
-            format_rinks = ?,
-            start_time = ?,
-            event_title = '',
-            public_notes = ?,
-            internal_notes = ?,
-            active_request_id = NULL,
-            updated_at = CURRENT_TIMESTAMP
-        WHERE slot_date = ?
-    ''', (opponent, venue, venue_address, match_type, format_rinks, start_time, public_notes, combined_internal, slot_date))
+    if match_type == 'Club Event':
+        cursor.execute('''
+            UPDATE calendar_slots
+            SET state = 'Club Event',
+                is_visible = 1,
+                opponent = '',
+                venue = ?,
+                venue_address = '',
+                match_type = 'Club Event',
+                format_rinks = '',
+                start_time = ?,
+                event_title = ?,
+                public_notes = ?,
+                internal_notes = ?,
+                active_request_id = NULL,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE slot_date = ?
+        ''', (venue, start_time, opponent, public_notes, combined_internal, slot_date))
 
-    sync_confirmed_slot_to_fixtures(conn, slot_date, opponent, venue, match_type, start_time, format_rinks, venue_address)
+        sync_confirmed_slot_to_fixtures(conn, slot_date, opponent, venue, 'Club Event', start_time, '', '', notes=public_notes)
+    else:
+        if venue == 'Away' and not venue_address:
+            venue_address = resolve_away_address('', opponent, get_club_addresses_map(conn))
+        cursor.execute('''
+            UPDATE calendar_slots
+            SET state = 'Confirmed',
+                is_visible = 1,
+                opponent = ?,
+                venue = ?,
+                venue_address = ?,
+                match_type = ?,
+                format_rinks = ?,
+                start_time = ?,
+                event_title = '',
+                public_notes = ?,
+                internal_notes = ?,
+                active_request_id = NULL,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE slot_date = ?
+        ''', (opponent, venue, venue_address, match_type, format_rinks, start_time, public_notes, combined_internal, slot_date))
 
-    if request.form.get('save_secretary') == '1':
-        upsert_club_secretary(
-            conn,
-            opponent,
-            req['contact_name'],
-            req['contact_email'],
-            req['contact_phone'],
-            address=venue_address,
-            overwrite_blank=False,
-        )
+        sync_confirmed_slot_to_fixtures(conn, slot_date, opponent, venue, match_type, start_time, format_rinks, venue_address, notes=public_notes)
+
+        if request.form.get('save_secretary') == '1':
+            upsert_club_secretary(
+                conn,
+                opponent,
+                req['contact_name'],
+                req['contact_email'],
+                req['contact_phone'],
+                address=venue_address,
+                overwrite_blank=False,
+            )
 
     conn.commit()
     conn.close()
 
-    flash(f'Approved! Confirmed fixture vs {opponent} ({venue}) on {format_pretty_date(slot_date)} and linked to Score Tracker.', 'success')
+    if match_type == 'Club Event':
+        flash(f'Approved! Saved Club Event "{opponent}" on {format_pretty_date(slot_date)}.', 'success')
+    else:
+        flash(f'Approved! Confirmed fixture {opponent} ({venue}) on {format_pretty_date(slot_date)} and linked to Score Tracker.', 'success')
     return redirect(url_for('index', view='calendar'))
 
 
@@ -2745,7 +2906,7 @@ def decline_fixture_request(req_id):
     ''', (next_state, eff_title, slot_date))
 
     if next_state == 'Club Event':
-        sync_confirmed_slot_to_fixtures(conn, slot_date, eff_title, 'Home', 'Club', '', '', '')
+        sync_confirmed_slot_to_fixtures(conn, slot_date, eff_title, 'Home', 'Club Event', '', '', '')
     else:
         unlink_unplayed_fixture_for_slot(conn, slot_date)
 
@@ -3104,7 +3265,7 @@ def upload_fixtures():
         try:
             fdt = date.fromisoformat(f['fixture_date'])
             if SEASON_2027_START <= fdt <= SEASON_2027_END:
-                if f['match_type'] == 'Club':
+                if f['match_type'] in ('Club', 'Club Event'):
                     cursor.execute('''
                         UPDATE calendar_slots
                         SET state = 'Club Event',
@@ -3112,7 +3273,7 @@ def upload_fixtures():
                             opponent = '',
                             venue = ?,
                             venue_address = '',
-                            match_type = 'Club',
+                            match_type = 'Club Event',
                             event_title = ?,
                             fixture_id = ?,
                             updated_at = CURRENT_TIMESTAMP
@@ -3161,27 +3322,33 @@ def add_single_fixture():
     opponent = request.form.get('opponent', '').strip()[:120]
     venue = 'Away' if request.form.get('venue', 'Home').strip() == 'Away' else 'Home'
     match_type = request.form.get('match_type', 'NCL').strip()
-    if match_type not in ('NCL', 'Friendly', 'Club'):
+    if match_type in ('Club', 'Club Event'):
+        match_type = 'Club Event'
+    elif match_type not in ('NCL', 'Friendly'):
         match_type = 'NCL'
     start_time = request.form.get('start_time', '').strip()[:30]
     venue_address = request.form.get('venue_address', '').strip()[:300] if venue == 'Away' else ''
+    notes = request.form.get('notes', '').strip()[:500]
 
     if not fixture_date or not opponent:
         conn.close()
         flash('Please provide both a Date and Team / Event Name.', 'error')
         return redirect(url_for('index', view='fixtures'))
 
+    if venue == 'Away' and not venue_address and match_type != 'Club Event':
+        venue_address = resolve_away_address('', opponent, get_club_addresses_map(conn))
+
     cursor = conn.cursor()
     cursor.execute('''
-        INSERT INTO fixtures (fixture_date, opponent, venue, match_type, start_time, venue_address)
-        VALUES (?, ?, ?, ?, ?, ?)
-    ''', (fixture_date, opponent, venue, match_type, start_time, venue_address))
+        INSERT INTO fixtures (fixture_date, opponent, venue, match_type, start_time, venue_address, notes)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+    ''', (fixture_date, opponent, venue, match_type, start_time, venue_address, notes))
     new_fid = cursor.lastrowid
 
     try:
         fdt = date.fromisoformat(fixture_date)
         if SEASON_2027_START <= fdt <= SEASON_2027_END:
-            if match_type == 'Club':
+            if match_type == 'Club Event':
                 cursor.execute('''
                     UPDATE calendar_slots
                     SET state = 'Club Event',
@@ -3189,13 +3356,14 @@ def add_single_fixture():
                         opponent = '',
                         venue = ?,
                         venue_address = '',
-                        match_type = 'Club',
+                        match_type = 'Club Event',
                         start_time = ?,
                         event_title = ?,
+                        public_notes = ?,
                         fixture_id = ?,
                         updated_at = CURRENT_TIMESTAMP
                     WHERE slot_date = ?
-                ''', (venue, start_time, opponent, new_fid, fixture_date))
+                ''', (venue, start_time, opponent, notes, new_fid, fixture_date))
             else:
                 cursor.execute('''
                     UPDATE calendar_slots
@@ -3207,17 +3375,18 @@ def add_single_fixture():
                         match_type = ?,
                         start_time = ?,
                         event_title = '',
+                        public_notes = ?,
                         fixture_id = ?,
                         updated_at = CURRENT_TIMESTAMP
                     WHERE slot_date = ?
-                ''', (opponent, venue, venue_address, match_type, start_time, new_fid, fixture_date))
+                ''', (opponent, venue, venue_address, match_type, start_time, notes, new_fid, fixture_date))
             cursor.execute('UPDATE fixtures SET calendar_date = ? WHERE id = ?', (fixture_date, new_fid))
     except ValueError:
         pass
 
     conn.commit()
     conn.close()
-    label = 'Club Event' if match_type == 'Club' else 'Fixture'
+    label = 'Club Event' if match_type == 'Club Event' else 'Fixture'
     flash(f'{label} "{opponent}" on {fixture_date} added!', 'success')
     return redirect(url_for('index', view='fixtures'))
 
@@ -3605,12 +3774,14 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         .state-badge {
             display: inline-flex;
             align-items: center;
-            gap: 5px;
-            padding: 4px 10px;
-            border-radius: 16px;
-            font-size: 0.76rem;
+            justify-content: center;
+            gap: 4px;
+            padding: 3px 9px;
+            border-radius: 14px;
+            font-size: 0.72rem;
             font-weight: 800;
             white-space: nowrap;
+            line-height: 1.2;
         }
         .state-available { background: #15803d; color: #ffffff; border: 1px solid #15803d; }
         .state-pending { background: #d97706; color: #ffffff; border: 1px solid #b45309; }
@@ -3698,25 +3869,31 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             font-weight: 800;
             color: var(--primary);
             background: var(--primary-light);
-            padding: 8px 14px;
+            padding: 6px 12px;
             border-radius: 8px;
-            margin: 18px 0 10px;
+            margin: 12px 0 6px;
+            font-size: 0.86rem;
             display: flex;
             align-items: center;
             justify-content: space-between;
         }
-        .month-section-header:first-of-type { margin-top: 4px; }
+        .month-section-header:first-of-type { margin-top: 2px; }
 
         .slot-card {
             border: 1.5px solid var(--border);
-            border-left: 7px solid var(--border);
-            border-radius: 12px;
-            padding: 12px 14px;
-            margin-bottom: 10px;
+            border-left: 6px solid var(--border);
+            border-radius: 9px;
+            padding: 6px 12px;
+            margin-bottom: 5px;
             background: #ffffff;
-            transition: box-shadow 0.15s, border-color 0.15s;
+            transition: box-shadow 0.15s, border-color 0.15s, transform 0.12s;
         }
-        .slot-card:hover { box-shadow: 0 4px 12px rgba(0,0,0,0.09); }
+        .slot-card:hover { box-shadow: 0 3px 10px rgba(0,0,0,0.08); }
+        .slot-card.clickable-slot { cursor: pointer; }
+        .slot-card.clickable-slot:hover {
+            border-color: #15803d;
+            box-shadow: 0 3px 10px rgba(21, 128, 61, 0.16);
+        }
         .slot-card.is-available {
             background: #dcfce7;
             border-color: #4ade80;
@@ -3745,21 +3922,43 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
         .slot-main {
             display: flex;
-            align-items: center;
+            align-items: flex-start;
             justify-content: space-between;
-            gap: 12px;
-            flex-wrap: wrap;
+            gap: 10px;
+            flex-wrap: nowrap;
         }
         .slot-date-col {
             display: flex;
+            align-items: flex-start;
+            gap: 10px;
+            flex: 1;
+            min-width: 0;
+        }
+        .slot-right-col {
+            display: flex;
+            flex-direction: column;
+            align-items: flex-end;
+            justify-content: flex-start;
+            gap: 5px;
+            flex-shrink: 0;
+            margin-left: auto;
+            text-align: right;
+        }
+        .slot-right-col .slot-actions {
+            display: flex;
             align-items: center;
-            gap: 12px;
-            min-width: 200px;
+            justify-content: flex-end;
+            gap: 5px;
+            flex-wrap: wrap;
+        }
+        .slot-right-col .btn-action {
+            padding: 3px 9px;
+            font-size: 0.75rem;
         }
         .slot-day-box {
-            width: 54px;
-            height: 54px;
-            border-radius: 10px;
+            width: 38px;
+            height: 38px;
+            border-radius: 8px;
             display: flex;
             flex-direction: column;
             align-items: center;
@@ -3804,48 +4003,51 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         .slot-card.is-club-event .slot-meta { color: #581c87; }
         .slot-card.is-blocked .slot-meta { color: #7f1d1d; }
         .slot-day-dow {
-            font-size: 0.68rem;
+            font-size: 0.62rem;
             font-weight: 800;
             text-transform: uppercase;
-            letter-spacing: 0.05em;
-            opacity: 0.85;
+            letter-spacing: 0.04em;
+            opacity: 0.9;
             line-height: 1;
         }
         .slot-day-num {
-            font-size: 1.25rem;
+            font-size: 1.05rem;
             font-weight: 800;
-            line-height: 1.1;
-            margin-top: 2px;
+            line-height: 1.05;
+            margin-top: 1px;
         }
         .slot-info {
             flex: 1;
-            min-width: 220px;
+            min-width: 0;
+            padding-top: 1px;
         }
         .slot-headline {
-            font-size: 1rem;
+            font-size: 0.92rem;
             font-weight: 800;
             color: var(--text);
             display: flex;
             align-items: center;
             gap: 6px;
             flex-wrap: wrap;
+            line-height: 1.25;
         }
         .slot-meta {
-            font-size: 0.82rem;
+            font-size: 0.78rem;
             color: var(--muted);
-            margin-top: 3px;
+            margin-top: 2px;
             display: flex;
             align-items: center;
-            gap: 8px;
+            gap: 6px;
             flex-wrap: wrap;
+            line-height: 1.25;
         }
         .slot-internal-note {
-            margin-top: 6px;
-            padding: 6px 10px;
+            margin-top: 4px;
+            padding: 4px 8px;
             background: #f1f5f9;
             border-left: 3px solid #475569;
             border-radius: 4px;
-            font-size: 0.78rem;
+            font-size: 0.76rem;
             color: #334155;
         }
         .away-address-row {
@@ -4842,11 +5044,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         {% endif %}
 
         <div class="card">
-            <div class="card-header" style="align-items:flex-start; margin-bottom:14px;">
+            <div class="card-header" style="align-items:flex-start; margin-bottom:12px;">
                 <div>
                     <h1 class="card-title" style="font-size: 1.3rem;">2027 Fixture Dates</h1>
-                    <p style="margin: 4px 0 0; font-size: 0.92rem; color: var(--muted);">
-                        Choose an available date below to request a match (29 Apr &ndash; 30 Sep 2027).
+                    <p style="margin: 4px 0 0; font-size: 0.9rem; color: var(--muted);">
+                        Click any Available date below to propose a fixture (29 Apr &ndash; 30 Sep 2027).
                     </p>
                 </div>
                 <button type="button" class="btn-action btn-primary" onclick="openAddDateModal()">
@@ -4871,7 +5073,14 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                         </div>
 
                         {% for s in mgroup.slots %}
-                        <div class="slot-card {% if s.state == 'Available' %}is-available{% elif s.state == 'Pending Request' %}is-pending{% elif s.state == 'Confirmed' %}is-confirmed{% elif s.state == 'Club Event' %}is-club-event{% else %}is-blocked{% endif %}">
+                        <div class="slot-card {% if s.state == 'Available' %}is-available clickable-slot{% elif s.state == 'Pending Request' %}is-pending{% elif s.state == 'Confirmed' %}is-confirmed{% elif s.state == 'Club Event' %}is-club-event{% else %}is-blocked{% endif %}"
+                             {% if s.state == 'Available' %}
+                             data-slot-date="{{ s.slot_date }}"
+                             data-pretty-date="{{ s.pretty_date }}"
+                             data-venue-pref="{{ s.venue_preference }}"
+                             onclick="openRequestModalFromCard(event, this)"
+                             title="Click to propose a fixture on {{ s.pretty_date }}"
+                             {% endif %}>
                             <div class="slot-main">
                                 <div class="slot-date-col">
                                     <div class="slot-day-box {% if s.is_target_day %}target-day{% endif %}">
@@ -4882,16 +5091,13 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                                         <div class="slot-headline">
                                             {% if s.state == 'Available' %}
                                                 <span>{{ s.pretty_date }}</span>
-                                                <span class="state-badge state-available">Available</span>
                                                 {% if s.venue_preference and s.venue_preference != 'Either' %}
                                                     <span class="badge {% if 'Home' in s.venue_preference %}badge-home{% else %}badge-away{% endif %}">{{ s.venue_preference }}</span>
                                                 {% endif %}
                                             {% elif s.state == 'Pending Request' %}
                                                 <span>{% if s.req_club %}{{ s.req_club }}{% elif s.opponent %}{{ s.opponent }}{% else %}Fixture Request{% endif %}</span>
-                                                <span class="state-badge state-pending">Pending Request</span>
                                             {% elif s.state == 'Confirmed' %}
-                                                <span>vs {{ s.opponent or 'TBC' }}</span>
-                                                <span class="state-badge state-confirmed">Confirmed</span>
+                                                <span>{{ s.opponent or 'TBC' }}</span>
                                                 {% if s.venue == 'Home' %}
                                                     <span class="badge badge-home">Home</span>
                                                 {% elif s.venue == 'Away' %}
@@ -4899,10 +5105,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                                                 {% endif %}
                                             {% elif s.state == 'Club Event' %}
                                                 <span>{{ s.event_title or 'Club Event' }}</span>
-                                                <span class="state-badge state-club-event">Club Event</span>
                                             {% else %}
                                                 <span>{{ s.event_title or 'Blocked' }}</span>
-                                                <span class="state-badge state-blocked">Blocked</span>
                                             {% endif %}
                                         </div>
 
@@ -4945,65 +5149,73 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                                     </div>
                                 </div>
 
-                                <div class="slot-actions">
+                                <div class="slot-right-col">
                                     {% if s.state == 'Available' %}
-                                        <button type="button" class="btn-action btn-propose"
-                                            data-slot-date="{{ s.slot_date }}"
-                                            data-pretty-date="{{ s.pretty_date }}"
-                                            data-venue-pref="{{ s.venue_preference }}"
-                                            onclick="openRequestModal(this)">
-                                            Propose Fixture
-                                        </button>
+                                        <span class="state-badge state-available">Available</span>
+                                    {% elif s.state == 'Pending Request' %}
+                                        <span class="state-badge state-pending">Pending Request</span>
                                     {% elif s.state == 'Confirmed' %}
-                                        {% if s.is_played %}
-                                            <span class="outcome-badge {{ s.match_result_class }}">
-                                                {{ s.match_result }} &bull; {{ s.hp_disp }}-{{ s.ap_disp }}
-                                            </span>
-                                            <a href="/?view=results" class="btn-action btn-view-scorecard">Scorecard</a>
-                                        {% else %}
-                                            <a href="/?view=record&date={{ s.slot_date }}&opponent={{ s.opponent|urlencode }}&venue={{ s.venue or 'Home' }}&type={{ s.match_type or 'Friendly' }}&fixture_id={{ s.fixture_id or '' }}&calendar_date={{ s.slot_date }}"
-                                               class="btn-action btn-record-score">
-                                                Record Score
-                                            </a>
-                                        {% endif %}
-                                    {% elif s.state == 'Pending Request' and is_secretary and s.req_id %}
-                                        <button type="button" class="btn-action btn-amber"
-                                            data-req-id="{{ s.req_id }}"
-                                            data-slot-date="{{ s.slot_date }}"
-                                            data-pretty-date="{{ s.pretty_date }}"
-                                            data-club="{{ s.req_club }}"
-                                            data-contact="{{ s.req_contact }}"
-                                            data-email="{{ s.req_email }}"
-                                            data-phone="{{ s.req_phone }}"
-                                            data-venue="{{ s.req_venue }}"
-                                            data-address="{{ s.display_address }}"
-                                            data-format="{{ s.req_format }}"
-                                            data-time="{{ s.req_time }}"
-                                            data-notes="{{ s.req_notes }}"
-                                            onclick="openApproveModal(this)">
-                                            Review Request
-                                        </button>
+                                        <span class="state-badge state-confirmed">Confirmed</span>
+                                    {% elif s.state == 'Club Event' %}
+                                        <span class="state-badge state-club-event">Club Event</span>
+                                    {% else %}
+                                        <span class="state-badge state-blocked">Blocked</span>
                                     {% endif %}
 
-                                    {% if is_secretary %}
-                                        <button type="button" class="btn-action btn-secondary"
-                                            data-slot-date="{{ s.slot_date }}"
-                                            data-pretty-date="{{ s.pretty_date }}"
-                                            data-is-target="{{ s.is_target_day }}"
-                                            data-state="{{ s.state }}"
-                                            data-venue-pref="{{ s.venue_preference }}"
-                                            data-opponent="{{ s.opponent }}"
-                                            data-venue="{{ s.venue }}"
-                                            data-address="{{ s.venue_address or s.display_address }}"
-                                            data-match-type="{{ s.match_type }}"
-                                            data-format="{{ s.format_rinks }}"
-                                            data-time="{{ s.start_time }}"
-                                            data-event-title="{{ s.event_title }}"
-                                            data-public-notes="{{ s.public_notes }}"
-                                            data-internal-notes="{{ s.internal_notes }}"
-                                            onclick="openEditSlotModal(this)">
-                                            Edit
-                                        </button>
+                                    {% if s.state == 'Confirmed' or (s.state == 'Pending Request' and is_secretary and s.req_id) or is_secretary %}
+                                    <div class="slot-actions">
+                                        {% if s.state == 'Confirmed' %}
+                                            {% if s.is_played %}
+                                                <span class="outcome-badge {{ s.match_result_class }}">
+                                                    {{ s.match_result }} &bull; {{ s.hp_disp }}-{{ s.ap_disp }}
+                                                </span>
+                                                <a href="/?view=results" class="btn-action btn-view-scorecard">Scorecard</a>
+                                            {% else %}
+                                                <a href="/?view=record&date={{ s.slot_date }}&opponent={{ s.opponent|urlencode }}&venue={{ s.venue or 'Home' }}&type={{ s.match_type or 'Friendly' }}&fixture_id={{ s.fixture_id or '' }}&calendar_date={{ s.slot_date }}"
+                                                   class="btn-action btn-record-score">
+                                                    Record Score
+                                                </a>
+                                            {% endif %}
+                                        {% elif s.state == 'Pending Request' and is_secretary and s.req_id %}
+                                            <button type="button" class="btn-action btn-amber"
+                                                data-req-id="{{ s.req_id }}"
+                                                data-slot-date="{{ s.slot_date }}"
+                                                data-pretty-date="{{ s.pretty_date }}"
+                                                data-club="{{ s.req_club }}"
+                                                data-contact="{{ s.req_contact }}"
+                                                data-email="{{ s.req_email }}"
+                                                data-phone="{{ s.req_phone }}"
+                                                data-venue="{{ s.req_venue }}"
+                                                data-address="{{ s.display_address }}"
+                                                data-format="{{ s.req_format }}"
+                                                data-time="{{ s.req_time }}"
+                                                data-notes="{{ s.req_notes }}"
+                                                onclick="openApproveModal(this)">
+                                                Review Request
+                                            </button>
+                                        {% endif %}
+
+                                        {% if is_secretary %}
+                                            <button type="button" class="btn-action btn-secondary"
+                                                data-slot-date="{{ s.slot_date }}"
+                                                data-pretty-date="{{ s.pretty_date }}"
+                                                data-is-target="{{ s.is_target_day }}"
+                                                data-state="{{ s.state }}"
+                                                data-venue-pref="{{ s.venue_preference }}"
+                                                data-opponent="{{ s.opponent }}"
+                                                data-venue="{{ s.venue }}"
+                                                data-address="{{ s.venue_address or s.display_address }}"
+                                                data-match-type="{{ s.match_type }}"
+                                                data-format="{{ s.format_rinks }}"
+                                                data-time="{{ s.start_time }}"
+                                                data-event-title="{{ s.event_title }}"
+                                                data-public-notes="{{ s.public_notes }}"
+                                                data-internal-notes="{{ s.internal_notes }}"
+                                                onclick="openEditSlotModal(this)">
+                                                Edit
+                                            </button>
+                                        {% endif %}
+                                    </div>
                                     {% endif %}
                                 </div>
                             </div>
@@ -5081,7 +5293,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                                                 <span style="color:var(--slot-pend-text);">{% if pend_club %}{{ pend_club }}{% else %}Pending{% endif %}</span>
                                                 <div class="cal-cell-sub">{{ s.short_date }}{% if pend_time %} &bull; {{ pend_time }}{% endif %}</div>
                                             {% elif s.state == 'Confirmed' %}
-                                                <span style="color:var(--slot-conf-text);">vs {{ s.opponent }}</span>
+                                                <span style="color:var(--slot-conf-text);">{{ s.opponent }}</span>
                                                 <div class="cal-cell-sub" style="color:var(--slot-conf-text);">{{ s.venue }} {{ s.start_time }}</div>
                                             {% elif s.state == 'Club Event' %}
                                                 <span style="color:var(--slot-club-text); font-weight:700;">{{ s.event_title or 'Club Event' }}</span>
@@ -5298,14 +5510,14 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                         <select id="fixSingleType" name="match_type" onchange="toggleFixtureSingleType()">
                             <option value="NCL">🏆 NCL League</option>
                             <option value="Friendly">🤝 Friendly</option>
-                            <option value="Club">🏅 Club Event</option>
+                            <option value="Club Event">🏅 Club Event</option>
                         </select>
                     </div>
                 </div>
                 <div class="form-grid-2">
                     <div>
                         <label for="fixSingleOpp" id="fixSingleOppLabel">Opposing Team *</label>
-                        <input type="text" id="fixSingleOpp" name="opponent" list="knownClubsList" placeholder="e.g. Broadway" required maxlength="120">
+                        <input type="text" id="fixSingleOpp" name="opponent" list="knownClubsList" placeholder="e.g. Broadway" required maxlength="120" oninput="autoFillFixSingleAddress(this.value)" onchange="autoFillFixSingleAddress(this.value)">
                     </div>
                     <div>
                         <label for="fixSingleVenue">Venue</label>
@@ -5322,9 +5534,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                     </div>
                     <div id="fixSingleAddrWrap" style="display:none;">
                         <label for="fixSingleAddr">Away Ground Address (Optional)</label>
-                        <input type="text" id="fixSingleAddr" name="venue_address" placeholder="Club address or postcode" maxlength="300">
+                        <input type="text" id="fixSingleAddr" name="venue_address" placeholder="Club address or postcode" maxlength="300" oninput="this.dataset.autofilled='0'">
                     </div>
                 </div>
+
+                <label for="fixSingleNotes">Notes (Optional)</label>
+                <input type="text" id="fixSingleNotes" name="notes" placeholder="e.g. Dress code, teas, rink details..." maxlength="500">
 
                 {% if not is_secretary %}
                 <div class="pin-wrapper" style="margin-top: 0; margin-bottom: 12px;">
@@ -5345,18 +5560,18 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                     Upload a <strong>.CSV</strong> or <strong>.TXT</strong> file, or paste fixture lines below. Dates inside 29 Apr – 30 Sep 2027 also sync onto the 2027 Calendar.
                 </p>
                 <div class="sample-format-box">
-                    <strong>Format:</strong> Date, Opponent or Event Name, Venue (Home/Away), Type (NCL/Friendly/Club), Away Address (optional)<br>
+                    <strong>Format:</strong> Date, Opponent or Event Name, Venue (Home/Away), Type (NCL/Friendly/Club Event), Away Address (optional)<br>
                     <em>Example:</em><br>
                     2027-05-13, Overbury, Home, NCL<br>
                     2027-05-20, Broadway, Away, NCL, Club Lane, Village, Postcode<br>
-                    2027-06-15, Club Finals Day, Home, Club
+                    2027-06-15, Club Finals Day, Home, Club Event
                 </div>
 
                 <label for="fixtures_file">Select Fixture File (.csv, .txt)</label>
                 <input type="file" id="fixtures_file" name="fixtures_file" accept=".csv,.txt" style="margin-bottom: 10px;">
 
                 <label for="fixtures_text">Or Paste Fixture Lines</label>
-                <textarea id="fixtures_text" name="fixtures_text" rows="5" placeholder="2027-05-13, Overbury, Home, NCL&#10;2027-06-15, Club Finals Day, Home, Club"></textarea>
+                <textarea id="fixtures_text" name="fixtures_text" rows="5" placeholder="2027-05-13, Overbury, Home, NCL&#10;2027-06-15, Club Finals Day, Home, Club Event"></textarea>
 
                 {% if not is_secretary %}
                 <div class="pin-wrapper" style="margin-top: 0; margin-bottom: 12px;">
@@ -5408,7 +5623,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                             <span>📅 {{ f.fixture_date }}</span>
                             <span>&bull;</span>
                             <span>
-                                {% if f.match_type == 'Club' %}
+                                {% if f.match_type == 'Club Event' %}
                                     {% if f.venue == 'Home' %}🏠 Northwick Bowling Club{% else %}🚌 Away Venue{% endif %}
                                 {% else %}
                                     {% if f.venue == 'Home' %}🏠 Home (Northwick){% else %}🚌 Away (@ {{ f.opponent }}){% endif %}
@@ -5418,15 +5633,15 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                             {% if f.format_rinks %}<span>&bull; {{ f.format_rinks }}</span>{% endif %}
                         </div>
                         <div class="fixture-opp">
-                            <a href="/fixture/{{ f.fixture_id }}" class="fixture-title-link">{% if f.match_type == 'Club' %}{{ f.opponent }}{% else %}vs {{ f.opponent }}{% endif %}</a>
+                            <a href="/fixture/{{ f.fixture_id }}" class="fixture-title-link">{{ f.opponent }}</a>
                             {% if f.match_type == 'NCL' %}
                                 <span class="badge badge-ncl">🏆 NCL League</span>
-                            {% elif f.match_type == 'Club' %}
+                            {% elif f.match_type == 'Club Event' %}
                                 <span class="badge badge-club">🏅 Club Event</span>
                             {% else %}
                                 <span class="badge badge-friendly">🤝 Friendly</span>
                             {% endif %}
-                            {% if f.match_type != 'Club' %}
+                            {% if f.match_type != 'Club Event' %}
                                 {% if f.venue == 'Home' %}
                                     <span class="badge badge-home">Home</span>
                                 {% else %}
@@ -5440,10 +5655,15 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                             <a href="{{ f.maps_url }}" target="_blank" rel="noopener noreferrer" class="maps-link">Open in Google Maps</a>
                         </div>
                         {% endif %}
+                        {% if f.display_notes %}
+                        <div style="margin-top:4px; font-size:0.82rem; color:#475569;">
+                            📝 {{ f.display_notes }}
+                        </div>
+                        {% endif %}
                     </div>
 
                     <div class="fixture-right">
-                        {% if f.match_type == 'Club' %}
+                        {% if f.match_type == 'Club Event' %}
                             <span class="outcome-badge" style="background:#f3e8ff; color:#6b21a8; border:1px solid #d8b4fe;">🏅 Club Event</span>
                             <a href="/fixture/{{ f.fixture_id }}" class="btn-action btn-view-scorecard">Event Details</a>
                         {% else %}
@@ -5500,11 +5720,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     <div class="card">
         <div class="card-header" style="align-items:flex-start;">
             <div>
-                <h2 class="card-title" style="font-size:1.3rem;">{% if fixture_detail.match_type == 'Club' %}{{ fixture_detail.opponent }}{% else %}Northwick BC vs {{ fixture_detail.opponent }}{% endif %}</h2>
+                <h2 class="card-title" style="font-size:1.3rem;">{{ fixture_detail.opponent }}</h2>
                 <div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:6px;">
                     {% if fixture_detail.match_type == 'NCL' %}
                         <span class="badge badge-ncl">🏆 NCL League</span>
-                    {% elif fixture_detail.match_type == 'Club' %}
+                    {% elif fixture_detail.match_type == 'Club Event' %}
                         <span class="badge badge-club">🏅 Club Event</span>
                     {% else %}
                         <span class="badge badge-friendly">🤝 Friendly</span>
@@ -5517,7 +5737,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 </div>
             </div>
             <div>
-                {% if fixture_detail.match_type == 'Club' %}
+                {% if fixture_detail.match_type == 'Club Event' %}
                     <span class="outcome-badge" style="background:#f3e8ff; color:#6b21a8; border:1px solid #d8b4fe;">🏅 Club Event</span>
                 {% elif fixture_detail.is_played %}
                     <span class="outcome-badge {{ fixture_detail.result_class }}">
@@ -5615,12 +5835,39 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         </div>
         {% endif %}
 
-        {% if fixture_detail.cal_public_notes %}
         <div style="background:#f8faf9; border:1px solid var(--border); border-radius:10px; padding:12px 14px; margin:12px 0; font-size:0.9rem;">
-            <div class="detail-info-label">Match Notes</div>
-            <div>{{ fixture_detail.cal_public_notes }}</div>
+            <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap;">
+                <div class="detail-info-label" style="margin:0;">Event Notes</div>
+                <button type="button" class="btn-action btn-view-scorecard" onclick="toggleDetailNotesForm()">
+                    {% if fixture_detail.display_notes %}✏️ Edit Notes{% else %}➕ Add Notes{% endif %}
+                </button>
+            </div>
+            {% if fixture_detail.display_notes %}
+                <div style="margin-top:6px; white-space:pre-line;">{{ fixture_detail.display_notes }}</div>
+            {% else %}
+                <div style="margin-top:6px; color:var(--muted); font-size:0.85rem;">No notes added for this event yet.</div>
+            {% endif %}
+
+            <form id="detailNotesForm" method="POST" action="/fixture/{{ fixture_detail.fixture_id }}/notes" style="display:none; margin-top:12px; padding-top:12px; border-top:1px dashed var(--border);">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="next_url" value="/fixture/{{ fixture_detail.fixture_id }}">
+
+                <label for="detailNotesInput">Notes for {{ fixture_detail.opponent }}</label>
+                <textarea id="detailNotesInput" name="notes" rows="3" placeholder="e.g. Dress code, teas, rink details, car sharing..." maxlength="500">{{ fixture_detail.display_notes }}</textarea>
+
+                {% if not is_secretary %}
+                <div class="pin-wrapper" style="margin-top:0; margin-bottom:10px;">
+                    <label for="detailNotesPin">Club PIN / Secretary Passcode</label>
+                    <input type="password" id="detailNotesPin" name="pin" placeholder="Enter PIN to save notes" required style="margin-bottom:0;">
+                </div>
+                {% endif %}
+
+                <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+                    <button type="submit" class="btn-submit" style="width:auto; padding:9px 16px; font-size:0.88rem;">💾 Save Notes</button>
+                    <button type="button" class="btn-delete-toggle" onclick="toggleDetailNotesForm()">Cancel</button>
+                </div>
+            </form>
         </div>
-        {% endif %}
 
         {% if fixture_detail.is_played %}
         <div style="margin-top:16px;">
@@ -5655,7 +5902,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         {% endif %}
 
         <div style="display:flex; gap:10px; flex-wrap:wrap; margin-top:16px; padding-top:14px; border-top:1px solid var(--border);">
-            {% if fixture_detail.match_type != 'Club' %}
+            {% if fixture_detail.match_type != 'Club Event' %}
                 {% if not fixture_detail.is_played %}
                     <a href="/?view=record&date={{ fixture_detail.fixture_date }}&opponent={{ fixture_detail.opponent|urlencode }}&venue={{ fixture_detail.venue }}&type={{ fixture_detail.match_type }}&fixture_id={{ fixture_detail.fixture_id }}&calendar_date={{ fixture_detail.calendar_date or fixture_detail.fixture_date }}"
                        class="btn-action btn-record-score">
@@ -5669,7 +5916,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         </div>
     </div>
 
-    {% if fixture_detail.match_type != 'Club' %}
+    {% if fixture_detail.match_type != 'Club Event' %}
     <!-- Previous Results History Box -->
     <div class="card">
         <div class="card-header">
@@ -5713,7 +5960,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                         <select id="hist_single_type" name="match_type">
                             <option value="NCL" {% if fixture_detail.match_type == 'NCL' %}selected{% endif %}>NCL</option>
                             <option value="Friendly" {% if fixture_detail.match_type == 'Friendly' %}selected{% endif %}>Friendly</option>
-                            <option value="Club" {% if fixture_detail.match_type == 'Club' %}selected{% endif %}>Club</option>
+                            <option value="Club Event" {% if fixture_detail.match_type == 'Club Event' %}selected{% endif %}>Club Event</option>
                         </select>
                     </div>
                 </div>
@@ -5944,7 +6191,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                         <select id="res_hist_type" name="match_type">
                             <option value="NCL">NCL</option>
                             <option value="Friendly">Friendly</option>
-                            <option value="Club">Club</option>
+                            <option value="Club Event">Club Event</option>
                         </select>
                     </div>
                 </div>
@@ -6442,7 +6689,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 <!-- ====================================================== -->
 <!-- MODAL 1: VISITING CLUB FIXTURE REQUEST                 -->
 <!-- ====================================================== -->
-<div class="modal-backdrop" id="requestModal" onclick="backdropClose(event, 'requestModal')">
+<div class="modal-backdrop" id="requestModal">
     <div class="modal-box">
         <div class="modal-header">
             <h3>📩 Propose a 2027 Fixture</h3>
@@ -6456,9 +6703,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <input type="hidden" name="slot_date" id="reqSlotDate">
 
-                <label for="reqClub">Opposing Club Name *</label>
+                <label for="reqClub" id="reqClubLabel">Opposing Club Name *</label>
                 <input type="text" id="reqClub" name="visiting_club" list="knownClubsList" placeholder="e.g. Chipping Campden" required maxlength="120" oninput="autoPopulateSecretary(this.value)" onchange="autoPopulateSecretary(this.value)">
                 <div id="reqAutoFillHint" class="autofill-hint"></div>
+                <div id="reqSavedAddressBox" style="display:none; background:#eff6ff; border:1px solid #bfdbfe; border-left:4px solid #1d4ed8; border-radius:8px; padding:8px 10px; margin:-4px 0 12px; font-size:0.83rem; color:#1e3a8a;"></div>
                 <datalist id="knownClubsList">
                     {% for t in known_clubs %}
                     <option value="{{ t }}"></option>
@@ -6475,10 +6723,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                     </div>
                     <div>
                         <label for="reqFormat">Competition *</label>
-                        <select id="reqFormat" name="format_rinks" required>
+                        <select id="reqFormat" name="format_rinks" required onchange="toggleReqClubEventMode()">
                             <option value="NCL" selected>NCL</option>
                             <option value="Friendly">Friendly</option>
-                            <option value="Club">Club</option>
+                            <option value="Club Event">Club Event</option>
                         </select>
                     </div>
                 </div>
@@ -6494,7 +6742,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 <label for="reqNotes">Notes (Contact details, teas/refreshments, dress code, alternative date)</label>
                 <textarea id="reqNotes" name="notes" rows="3" placeholder="e.g. Your name &amp; contact phone/email, Greys/Whites, afternoon tea after match, or alternative date..." maxlength="800"></textarea>
 
-                <button type="submit" class="btn-submit">📨 Submit Fixture Request</button>
+                <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+                    <button type="submit" class="btn-submit" style="flex:1;">📨 Submit Fixture Request</button>
+                    <button type="button" class="btn-action btn-secondary" style="padding:12px 16px;" onclick="closeModal('requestModal')">Cancel</button>
+                </div>
             </form>
         </div>
     </div>
@@ -6503,7 +6754,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 <!-- ====================================================== -->
 <!-- MODAL 1B: ADD ANOTHER 2027 DATE (MON/WED/FRI/SAT)      -->
 <!-- ====================================================== -->
-<div class="modal-backdrop" id="addDateModal" onclick="backdropClose(event, 'addDateModal')">
+<div class="modal-backdrop" id="addDateModal">
     <div class="modal-box" style="max-width:460px;">
         <div class="modal-header">
             <h3>📅 Add Another 2027 Date</h3>
@@ -6522,7 +6773,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 <input type="date" id="addExtraDateInput" name="slot_date" min="2027-04-29" max="2027-09-30" required>
 
                 {% if is_secretary %}
-                    <button type="submit" class="btn-submit">✅ Add Date to Calendar</button>
+                    <div style="display:flex; gap:10px; align-items:center;">
+                        <button type="submit" class="btn-submit" style="flex:1;">✅ Add Date to Calendar</button>
+                        <button type="button" class="btn-action btn-secondary" style="padding:12px 16px;" onclick="closeModal('addDateModal')">Cancel</button>
+                    </div>
                 {% else %}
                     <button type="button" class="btn-submit" style="margin-bottom:12px;" onclick="requestOnPickedDate()">
                         📨 Request Fixture on This Date
@@ -6536,9 +6790,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                             <label for="addDatePin">Club PIN / Secretary Passcode</label>
                             <input type="password" id="addDatePin" name="pin" placeholder="Enter PIN to add date" required style="margin-bottom:0;">
                         </div>
-                        <button type="submit" class="btn-action btn-secondary" style="width:100%; justify-content:center; padding:10px;">
-                            + Add Date as Available
-                        </button>
+                        <div style="display:flex; gap:8px; align-items:center;">
+                            <button type="submit" class="btn-action btn-secondary" style="flex:1; justify-content:center; padding:10px;">
+                                + Add Date as Available
+                            </button>
+                            <button type="button" class="btn-action btn-neutral" style="padding:10px 14px;" onclick="closeModal('addDateModal')">Cancel</button>
+                        </div>
                     </div>
                 {% endif %}
             </form>
@@ -6549,7 +6806,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 <!-- ====================================================== -->
 <!-- MODAL 2: SECRETARY LOGIN / FIRST-RUN SETUP             -->
 <!-- ====================================================== -->
-<div class="modal-backdrop" id="secretaryAuthModal" onclick="backdropClose(event, 'secretaryAuthModal')">
+<div class="modal-backdrop" id="secretaryAuthModal">
     <div class="modal-box" style="max-width:440px;">
         <div class="modal-header">
             <h3>{% if sec_auth.needs_setup %}🔐 Set Up Fixtures Secretary Mode{% else %}🔒 Fixtures Secretary Sign In{% endif %}</h3>
@@ -6568,7 +6825,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                     <label for="setupPassConfirm">Confirm Passcode / PIN</label>
                     <input type="password" id="setupPassConfirm" name="confirm_passcode" minlength="4" required autocomplete="new-password">
 
-                    <button type="submit" class="btn-submit">🔐 Claim &amp; Unlock Secretary Mode</button>
+                    <div style="display:flex; gap:10px; align-items:center;">
+                        <button type="submit" class="btn-submit" style="flex:1;">🔐 Claim &amp; Unlock Secretary Mode</button>
+                        <button type="button" class="btn-action btn-secondary" style="padding:12px 14px;" onclick="closeModal('secretaryAuthModal')">Cancel</button>
+                    </div>
                 </form>
             {% else %}
                 <p style="font-size:0.86rem; color:var(--muted); margin-top:0;">
@@ -6579,7 +6839,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                     <input type="hidden" name="next_view" value="{{ active_view }}">
                     <label for="secPassInput">Secretary Password / PIN</label>
                     <input type="password" id="secPassInput" name="passcode" placeholder="Enter password or PIN" required autocomplete="current-password">
-                    <button type="submit" class="btn-submit">🔓 Unlock Secretary Mode</button>
+                    <div style="display:flex; gap:10px; align-items:center;">
+                        <button type="submit" class="btn-submit" style="flex:1;">🔓 Unlock Secretary Mode</button>
+                        <button type="button" class="btn-action btn-secondary" style="padding:12px 14px;" onclick="closeModal('secretaryAuthModal')">Cancel</button>
+                    </div>
                 </form>
             {% endif %}
         </div>
@@ -6590,7 +6853,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 <!-- MODAL 3: SECRETARY EDIT SLOT MODAL                     -->
 <!-- ====================================================== -->
 {% if is_secretary %}
-<div class="modal-backdrop" id="editSlotModal" onclick="backdropClose(event, 'editSlotModal')">
+<div class="modal-backdrop" id="editSlotModal">
     <div class="modal-box">
         <div class="modal-header">
             <h3>✏️ Manage 2027 Calendar Slot</h3>
@@ -6649,7 +6912,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                             <select id="editMatchType" name="match_type">
                                 <option value="Friendly">🤝 Friendly</option>
                                 <option value="NCL">🏆 NCL League</option>
-                                <option value="Club">🏅 Club Event</option>
+                                <option value="Club Event">🏅 Club Event</option>
                             </select>
                         </div>
                         <div>
@@ -6689,6 +6952,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                     <button type="submit" class="btn-submit" style="flex:1;" onclick="document.getElementById('editSlotAction').value='save'">💾 Save Slot Changes</button>
                     <button type="submit" id="cancelFixtureBtn" class="btn-action btn-danger" style="padding:12px 16px;" onclick="document.getElementById('editSlotAction').value='cancel_fixture'">Cancel Fixture</button>
                     <button type="submit" id="hideExtraDateBtn" class="btn-action btn-secondary" style="padding:12px 14px; display:none;" onclick="document.getElementById('editSlotAction').value='hide_date'">Hide Extra Date</button>
+                    <button type="button" class="btn-action btn-neutral" style="padding:12px 14px;" onclick="closeModal('editSlotModal')">Cancel</button>
                 </div>
             </form>
         </div>
@@ -6698,7 +6962,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 <!-- ====================================================== -->
 <!-- MODAL 4: APPROVE PENDING REQUEST MODAL                 -->
 <!-- ====================================================== -->
-<div class="modal-backdrop" id="approveModal" onclick="backdropClose(event, 'approveModal')">
+<div class="modal-backdrop" id="approveModal">
     <div class="modal-box">
         <div class="modal-header">
             <h3>✅ Approve Fixture Request</h3>
@@ -6716,7 +6980,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
                 <div class="form-row-2">
                     <div>
-                        <label for="appOpponent">Confirmed Opponent</label>
+                        <label for="appOpponent">Confirmed Opponent / Event</label>
                         <input type="text" id="appOpponent" name="opponent" required maxlength="120">
                     </div>
                     <div>
@@ -6739,7 +7003,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                         <select id="appMatchType" name="match_type">
                             <option value="Friendly">🤝 Friendly</option>
                             <option value="NCL">🏆 NCL League</option>
-                            <option value="Club">🏅 Club Event</option>
+                            <option value="Club Event">🏅 Club Event</option>
                         </select>
                     </div>
                     <div>
@@ -6764,10 +7028,13 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
                 <label style="display:flex; align-items:center; gap:8px; font-weight:600; font-size:0.84rem; margin-bottom:14px; cursor:pointer;">
                     <input type="checkbox" name="save_secretary" value="1" checked style="width:auto; margin:0;">
-                    <span>Save / update opposing club contact in Club Secretaries directory</span>
+                    <span>Save / update opposing club details in Team Details (ignored for Club Events)</span>
                 </label>
 
-                <button type="submit" class="btn-submit">✅ Approve &amp; Lock In Confirmed Fixture</button>
+                <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+                    <button type="submit" class="btn-submit" style="flex:1;">✅ Approve &amp; Lock In</button>
+                    <button type="button" class="btn-action btn-secondary" style="padding:12px 16px;" onclick="closeModal('approveModal')">Cancel</button>
+                </div>
             </form>
         </div>
     </div>
@@ -6776,7 +7043,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 <!-- ====================================================== -->
 <!-- MODAL 5: DECLINE PENDING REQUEST MODAL                 -->
 <!-- ====================================================== -->
-<div class="modal-backdrop" id="declineModal" onclick="backdropClose(event, 'declineModal')">
+<div class="modal-backdrop" id="declineModal">
     <div class="modal-box" style="max-width:440px;">
         <div class="modal-header" style="background:linear-gradient(135deg,#991b1b,#dc2626);">
             <h3>✕ Decline Fixture Request</h3>
@@ -6802,7 +7069,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 <label for="decNote">Internal Reason / Note (Optional)</label>
                 <input type="text" id="decNote" name="secretary_note" placeholder="e.g. Date clash, offered alternative" maxlength="500">
 
-                <button type="submit" class="btn-action btn-danger" style="width:100%; justify-content:center; padding:12px;">Confirm Decline</button>
+                <div style="display:flex; gap:10px; align-items:center;">
+                    <button type="submit" class="btn-action btn-danger" style="flex:1; justify-content:center; padding:12px;">Confirm Decline</button>
+                    <button type="button" class="btn-action btn-secondary" style="padding:12px 16px;" onclick="closeModal('declineModal')">Cancel</button>
+                </div>
             </form>
         </div>
     </div>
@@ -6833,6 +7103,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     </div>
 </div>
 
+<script type="application/json" id="clubAddressesData">{{ club_addresses_map | tojson }}</script>
 {% if is_secretary %}
 <script type="application/json" id="clubSecretariesData">{{ club_secretaries_map | tojson }}</script>
 {% endif %}
@@ -6846,21 +7117,34 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
     function openModal(id) {
         const el = document.getElementById(id);
-        if (el) el.classList.add('open');
+        if (el) {
+            el.classList.add('open');
+            document.body.style.overflow = 'hidden';
+        }
     }
 
     function closeModal(id) {
         const el = document.getElementById(id);
         if (el) el.classList.remove('open');
+        if (!document.querySelector('.modal-backdrop.open')) {
+            document.body.style.overflow = '';
+        }
     }
 
     function backdropClose(evt, id) {
-        if (evt.target && evt.target.id === id) closeModal(id);
+        if (evt && evt.target === evt.currentTarget && evt.target.id === id) closeModal(id);
     }
 
     document.addEventListener('keydown', function(e) {
         if (e.key === 'Escape') {
-            document.querySelectorAll('.modal-backdrop.open').forEach(m => m.classList.remove('open'));
+            const active = document.activeElement;
+            const tag = active ? (active.tagName || '').toUpperCase() : '';
+            if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+            // Only close the read-only summary modal on Escape; keep data-entry modals open until user clicks Cancel / X
+            const summary = document.getElementById('summaryModal');
+            if (summary && summary.classList.contains('open')) {
+                closeModal('summaryModal');
+            }
         }
     });
 
@@ -6871,6 +7155,24 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             .replace(/\s+/g, ' ')
             .replace(/\s+(bowling\s+club|b\.?c\.?)$/, '')
             .trim();
+    }
+
+    function getClubAddressesMap() {
+        const el = document.getElementById('clubAddressesData');
+        if (!el) return null;
+        try {
+            return JSON.parse(el.textContent || '{}');
+        } catch (e) {
+            return null;
+        }
+    }
+
+    function lookupSavedClubAddress(clubName) {
+        const map = getClubAddressesMap();
+        if (!map || !clubName) return '';
+        const lower = clubName.trim().toLowerCase();
+        const norm = normalizeClubKeyJs(clubName);
+        return map[lower] || (norm ? map[norm] : '') || '';
     }
 
     function getClubSecretariesMap() {
@@ -6898,24 +7200,78 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         wrap.style.display = (sel.value === 'Away') ? 'block' : 'none';
     }
 
+    function renderReqSavedAddressBox(clubName, savedAddr) {
+        const box = document.getElementById('reqSavedAddressBox');
+        if (!box) return;
+        box.textContent = '';
+        if (!savedAddr) {
+            box.style.display = 'none';
+            return;
+        }
+        const label = document.createElement('div');
+        label.style.fontWeight = '700';
+        label.textContent = '📍 Saved Ground Address (' + clubName.trim() + '):';
+        const addrLine = document.createElement('div');
+        addrLine.style.marginTop = '2px';
+        addrLine.textContent = savedAddr;
+        const link = document.createElement('a');
+        link.href = 'https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent(savedAddr);
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        link.className = 'maps-link';
+        link.style.marginTop = '5px';
+        link.textContent = '🗺️ Open in Google Maps';
+        box.appendChild(label);
+        box.appendChild(addrLine);
+        box.appendChild(link);
+        box.style.display = 'block';
+    }
+
+    function toggleReqClubEventMode() {
+        const compSel = document.getElementById('reqFormat');
+        const lbl = document.getElementById('reqClubLabel');
+        const clubInp = document.getElementById('reqClub');
+        const hintEl = document.getElementById('reqAutoFillHint');
+        if (!compSel || !lbl || !clubInp) return;
+        if (compSel.value === 'Club Event') {
+            lbl.textContent = 'Club Event Name *';
+            clubInp.placeholder = "e.g. President's Day, Club Triples";
+            clubInp.removeAttribute('list');
+            renderReqSavedAddressBox('', '');
+            if (hintEl) { hintEl.textContent = ''; hintEl.classList.remove('visible'); }
+        } else {
+            lbl.textContent = 'Opposing Club Name *';
+            clubInp.placeholder = 'e.g. Chipping Campden';
+            clubInp.setAttribute('list', 'knownClubsList');
+            autoPopulateSecretary(clubInp.value);
+        }
+    }
+
     function autoPopulateSecretary(clubName) {
+        const compSel = document.getElementById('reqFormat');
         const addrEl = document.getElementById('reqAddress');
         const hintEl = document.getElementById('reqAutoFillHint');
+        if (compSel && compSel.value === 'Club Event') {
+            renderReqSavedAddressBox('', '');
+            if (hintEl) { hintEl.textContent = ''; hintEl.classList.remove('visible'); }
+            return;
+        }
         const match = lookupSavedSecretary(clubName);
-        if (match) {
+        const savedAddr = (match && match.address) ? match.address : lookupSavedClubAddress(clubName);
+        if (savedAddr) {
             if (addrEl && (!addrEl.value.trim() || addrEl.dataset.autofilled === '1')) {
-                addrEl.value = match.address || '';
+                addrEl.value = savedAddr;
                 addrEl.dataset.autofilled = '1';
             }
-            if (hintEl && match.address) {
-                hintEl.textContent = '✓ Auto-populated saved ground address for ' + match.club_name;
+            const displayClub = (match && match.club_name) ? match.club_name : clubName;
+            renderReqSavedAddressBox(displayClub, savedAddr);
+            if (hintEl) {
+                hintEl.textContent = '✓ Found saved ground address for ' + displayClub;
                 hintEl.classList.add('visible');
-            } else if (hintEl) {
-                hintEl.textContent = '';
-                hintEl.classList.remove('visible');
             }
         } else {
             if (addrEl && addrEl.dataset.autofilled === '1') { addrEl.value = ''; addrEl.dataset.autofilled = '0'; }
+            renderReqSavedAddressBox('', '');
             if (hintEl) {
                 hintEl.textContent = '';
                 hintEl.classList.remove('visible');
@@ -6923,12 +7279,27 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         }
     }
 
+    function autoFillFixSingleAddress(clubName) {
+        const typeSel = document.getElementById('fixSingleType');
+        const addrEl = document.getElementById('fixSingleAddr');
+        if (!addrEl || (typeSel && typeSel.value === 'Club Event')) return;
+        const savedAddr = lookupSavedClubAddress(clubName);
+        if (savedAddr && (!addrEl.value.trim() || addrEl.dataset.autofilled === '1')) {
+            addrEl.value = savedAddr;
+            addrEl.dataset.autofilled = '1';
+        } else if (!savedAddr && addrEl.dataset.autofilled === '1') {
+            addrEl.value = '';
+            addrEl.dataset.autofilled = '0';
+        }
+    }
+
     function updateEditSecretaryHint(clubName) {
         const hintEl = document.getElementById('editSecRefHint');
         const addrEl = document.getElementById('editAddress');
         const match = lookupSavedSecretary(clubName);
-        if (addrEl && match && match.address && (!addrEl.value.trim() || addrEl.dataset.autofilled === '1')) {
-            addrEl.value = match.address;
+        const savedAddr = (match && match.address) ? match.address : lookupSavedClubAddress(clubName);
+        if (addrEl && savedAddr && (!addrEl.value.trim() || addrEl.dataset.autofilled === '1')) {
+            addrEl.value = savedAddr;
             addrEl.dataset.autofilled = '1';
         }
         if (!hintEl) return;
@@ -6979,6 +7350,13 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         });
     }
 
+    function openRequestModalFromCard(event, cardEl) {
+        if (event && event.target && event.target.closest('a, button, input, select, textarea, form, label')) {
+            return;
+        }
+        openRequestModal(cardEl);
+    }
+
     function openRequestModal(btn) {
         const slotDateStr = btn.dataset.slotDate || '';
         document.getElementById('reqSlotDate').value = slotDateStr;
@@ -6991,6 +7369,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
         const compSel = document.getElementById('reqFormat');
         if (compSel) compSel.value = 'NCL';
+        toggleReqClubEventMode();
 
         const timeInput = document.getElementById('reqTime');
         if (timeInput) {
@@ -7009,6 +7388,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         if (clubInput && clubInput.value.trim()) {
             autoPopulateSecretary(clubInput.value);
         } else {
+            renderReqSavedAddressBox('', '');
             const hintEl = document.getElementById('reqAutoFillHint');
             if (hintEl) { hintEl.textContent = ''; hintEl.classList.remove('visible'); }
         }
@@ -7068,7 +7448,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             editAddrEl.value = d.address || '';
             editAddrEl.dataset.autofilled = editAddrEl.value.trim() ? '0' : '1';
         }
-        document.getElementById('editMatchType').value = (d.matchType === 'NCL' || d.matchType === 'Club') ? d.matchType : 'Friendly';
+        const normType = (d.matchType === 'Club' || d.matchType === 'Club Event') ? 'Club Event' : ((d.matchType === 'NCL') ? 'NCL' : 'Friendly');
+        document.getElementById('editMatchType').value = normType;
         document.getElementById('editFormat').value = d.format || '';
         document.getElementById('editTime').value = d.time || '';
         document.getElementById('editEventTitle').value = d.eventTitle || '';
@@ -7106,7 +7487,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             let initAddr = d.address || '';
             if (!initAddr && d.club) {
                 const secMatch = lookupSavedSecretary(d.club);
-                if (secMatch && secMatch.address) initAddr = secMatch.address;
+                initAddr = (secMatch && secMatch.address) ? secMatch.address : lookupSavedClubAddress(d.club);
             }
             appAddrEl.value = initAddr;
         }
@@ -7114,7 +7495,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         const fmt = d.format || '4 Rinks - Friendly';
         document.getElementById('appFormat').value = fmt;
         const fmtLow = fmt.toLowerCase();
-        document.getElementById('appMatchType').value = (fmtLow.indexOf('club') !== -1) ? 'Club' : ((fmtLow.indexOf('ncl') !== -1 || fmtLow.indexOf('league') !== -1) ? 'NCL' : 'Friendly');
+        document.getElementById('appMatchType').value = (fmtLow.indexOf('club') !== -1) ? 'Club Event' : ((fmtLow.indexOf('ncl') !== -1 || fmtLow.indexOf('league') !== -1) ? 'NCL' : 'Friendly');
         document.getElementById('appTime').value = d.time || '14:30';
         document.getElementById('appPublicNotes').value = '';
         document.getElementById('appInternalNotes').value = d.notes || '';
@@ -7284,12 +7665,15 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         const lbl = document.getElementById('fixSingleOppLabel');
         const inp = document.getElementById('fixSingleOpp');
         if (!sel || !lbl || !inp) return;
-        if (sel.value === 'Club') {
+        if (sel.value === 'Club Event') {
             lbl.textContent = 'Club Event Name *';
             inp.placeholder = "e.g. President's Day, Club Finals";
+            inp.removeAttribute('list');
         } else {
             lbl.textContent = 'Opposing Team *';
             inp.placeholder = 'e.g. Broadway';
+            inp.setAttribute('list', 'knownClubsList');
+            autoFillFixSingleAddress(inp.value);
         }
     }
 
@@ -7300,6 +7684,17 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         form.style.display = isHidden ? 'block' : 'none';
         if (isHidden) {
             const inp = document.getElementById('detailAwayAddrInput');
+            if (inp) inp.focus();
+        }
+    }
+
+    function toggleDetailNotesForm() {
+        const form = document.getElementById('detailNotesForm');
+        if (!form) return;
+        const isHidden = form.style.display === 'none' || !form.style.display;
+        form.style.display = isHidden ? 'block' : 'none';
+        if (isHidden) {
+            const inp = document.getElementById('detailNotesInput');
             if (inp) inp.focus();
         }
     }
