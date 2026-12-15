@@ -1962,20 +1962,108 @@ def fixture_detail_view(fixture_id):
     )
 
 
-@app.route('/fixture/<int:fixture_id>/notes', methods=['POST'])
-def save_fixture_notes(fixture_id):
+@app.route('/fixture/<int:fixture_id>/edit', methods=['POST'])
+def edit_fixture(fixture_id):
     next_url = _safe_local_next_url(request.form.get('next_url', ''), f'/fixture/{fixture_id}')
-    if not verify_csrf_and_origin():
-        flash('Session expired or invalid form submission. Please try again.', 'error')
+    if not is_secretary() or not verify_csrf_and_origin():
+        flash('Fixtures Secretary login required to edit fixtures.', 'error')
         return redirect(next_url)
 
     conn = get_db()
-    pin = request.form.get('pin', '').strip()
-    if not verify_club_or_secretary_pin(conn, pin):
+    row = conn.execute('SELECT * FROM fixtures WHERE id = ?', (fixture_id,)).fetchone()
+    if not row:
         conn.close()
-        flash('Incorrect Club PIN (or sign into Secretary Mode). Cannot update event notes.', 'error')
+        flash('Fixture not found.', 'error')
+        return redirect(url_for('index', view='fixtures'))
+
+    fixture_date = normalize_match_date(request.form.get('fixture_date', '').strip())
+    opponent = request.form.get('opponent', '').strip()[:120]
+    venue = 'Away' if request.form.get('venue', 'Home').strip() == 'Away' else 'Home'
+    match_type = request.form.get('match_type', 'NCL').strip()
+    if match_type in ('Club', 'Club Event'):
+        match_type = 'Club Event'
+    elif match_type not in ('NCL', 'Friendly'):
+        match_type = 'NCL'
+    start_time = request.form.get('start_time', '').strip()[:30]
+    format_rinks = request.form.get('format_rinks', '').strip()[:120]
+    venue_address = request.form.get('venue_address', '').strip()[:300] if venue == 'Away' else ''
+    notes = request.form.get('notes', '').strip()[:500]
+
+    if not fixture_date or not opponent:
+        conn.close()
+        flash('Please provide both a Date and Team / Event Name.', 'error')
         return redirect(next_url)
 
+    if venue == 'Away' and not venue_address and match_type != 'Club Event':
+        venue_address = resolve_away_address('', opponent, get_club_addresses_map(conn))
+
+    cursor = conn.cursor()
+    old_cal_date = (row['calendar_date'] or '').strip()
+    if old_cal_date and old_cal_date != fixture_date:
+        cursor.execute('UPDATE calendar_slots SET fixture_id = NULL WHERE fixture_id = ?', (fixture_id,))
+
+    new_cal_date = ''
+    try:
+        fdt = date.fromisoformat(fixture_date)
+        if SEASON_2027_START <= fdt <= SEASON_2027_END:
+            new_cal_date = fixture_date
+            if match_type == 'Club Event':
+                cursor.execute('''
+                    UPDATE calendar_slots
+                    SET state = 'Club Event',
+                        is_visible = 1,
+                        opponent = '',
+                        venue = ?,
+                        venue_address = '',
+                        match_type = 'Club Event',
+                        format_rinks = '',
+                        start_time = ?,
+                        event_title = ?,
+                        public_notes = ?,
+                        fixture_id = ?,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE slot_date = ?
+                ''', (venue, start_time, opponent, notes, fixture_id, fixture_date))
+            else:
+                cursor.execute('''
+                    UPDATE calendar_slots
+                    SET state = 'Confirmed',
+                        is_visible = 1,
+                        opponent = ?,
+                        venue = ?,
+                        venue_address = ?,
+                        match_type = ?,
+                        format_rinks = ?,
+                        start_time = ?,
+                        event_title = '',
+                        public_notes = ?,
+                        fixture_id = ?,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE slot_date = ?
+                ''', (opponent, venue, venue_address, match_type, format_rinks, start_time, notes, fixture_id, fixture_date))
+    except ValueError:
+        pass
+
+    cursor.execute('''
+        UPDATE fixtures
+        SET fixture_date = ?, opponent = ?, venue = ?, match_type = ?, start_time = ?, format_rinks = ?, calendar_date = ?, venue_address = ?, notes = ?
+        WHERE id = ?
+    ''', (fixture_date, opponent, venue, match_type, start_time, format_rinks, new_cal_date, venue_address, notes, fixture_id))
+
+    conn.commit()
+    conn.close()
+    flash(f'Updated "{opponent}" ({fixture_date}).', 'success')
+    return redirect(next_url)
+
+
+@app.route('/fixture/<int:fixture_id>/notes', methods=['POST'])
+def save_fixture_notes(fixture_id):
+    next_url = _safe_local_next_url(request.form.get('next_url', ''), f'/fixture/{fixture_id}')
+    if not is_secretary() or not verify_csrf_and_origin():
+        flash('Fixtures Secretary login required to edit event notes.', 'error')
+        return redirect(next_url)
+
+    conn = get_db()
     row = conn.execute('SELECT id, calendar_date FROM fixtures WHERE id = ?', (fixture_id,)).fetchone()
     if not row:
         conn.close()
@@ -2003,17 +2091,11 @@ def save_fixture_notes(fixture_id):
 @app.route('/clubs/address/save', methods=['POST'])
 def save_team_address():
     next_url = _safe_local_next_url(request.form.get('next_url', ''), '/?view=fixtures&addresses=1')
-    if not verify_csrf_and_origin():
-        flash('Session expired or invalid form submission. Please try again.', 'error')
+    if not is_secretary() or not verify_csrf_and_origin():
+        flash('Fixtures Secretary login required to edit team addresses.', 'error')
         return redirect(next_url)
 
     conn = get_db()
-    pin = request.form.get('pin', '').strip()
-    if not verify_club_or_secretary_pin(conn, pin):
-        conn.close()
-        flash('Incorrect Club PIN (or sign into Secretary Mode). Cannot save team address.', 'error')
-        return redirect(next_url)
-
     club_name = request.form.get('club_name', '').strip()[:120]
     address = request.form.get('address', '').strip()[:300]
     fixture_id_raw = request.form.get('fixture_id', '').strip()
@@ -3220,12 +3302,11 @@ def add_match():
 
 @app.route('/upload_fixtures', methods=['POST'])
 def upload_fixtures():
-    conn = get_db()
-    pin = request.form.get('pin', '').strip()
-    if not verify_club_or_secretary_pin(conn, pin):
-        conn.close()
-        flash('Incorrect Club PIN (or sign into Secretary Mode). Fixtures upload rejected.', 'error')
+    if not is_secretary() or not verify_csrf_and_origin():
+        flash('Fixtures Secretary login required to upload fixtures.', 'error')
         return redirect(url_for('index', view='fixtures'))
+
+    conn = get_db()
 
     fixtures_text = request.form.get('fixtures_text', '').strip()
 
@@ -3306,17 +3387,12 @@ def upload_fixtures():
 
 @app.route('/fixtures/add', methods=['POST'])
 def add_single_fixture():
-    """Adds a single Fixture or Club Event directly from the Fixtures page (syncing with 2027 Calendar if applicable)."""
-    if not verify_csrf_and_origin():
-        flash('Session expired or invalid form submission. Please try again.', 'error')
+    """Adds a single Fixture or Club Event directly from the Fixtures page (Secretary Mode only)."""
+    if not is_secretary() or not verify_csrf_and_origin():
+        flash('Fixtures Secretary login required to add fixtures.', 'error')
         return redirect(url_for('index', view='fixtures'))
 
     conn = get_db()
-    pin = request.form.get('pin', '').strip()
-    if not verify_club_or_secretary_pin(conn, pin):
-        conn.close()
-        flash('Incorrect Club PIN (or sign into Secretary Mode). Cannot add fixture.', 'error')
-        return redirect(url_for('index', view='fixtures'))
 
     fixture_date = normalize_match_date(request.form.get('fixture_date', '').strip())
     opponent = request.form.get('opponent', '').strip()[:120]
@@ -3393,32 +3469,28 @@ def add_single_fixture():
 
 @app.route('/delete_fixture/<int:fixture_id>', methods=['POST'])
 def delete_fixture(fixture_id):
-    conn = get_db()
-    pin = request.form.get('pin', '').strip()
-    if not verify_club_or_secretary_pin(conn, pin):
-        conn.close()
-        flash('Incorrect Club PIN (or sign into Secretary Mode). Cannot delete fixture.', 'error')
+    if not is_secretary() or not verify_csrf_and_origin():
+        flash('Fixtures Secretary login required to remove fixtures.', 'error')
         return redirect(url_for('index', view='fixtures'))
 
+    conn = get_db()
     cursor = conn.cursor()
     cursor.execute('UPDATE calendar_slots SET fixture_id = NULL WHERE fixture_id = ?', (fixture_id,))
     cursor.execute('DELETE FROM fixtures WHERE id = ?', (fixture_id,))
     conn.commit()
     conn.close()
 
-    flash('Fixture successfully deleted.', 'success')
+    flash('Fixture successfully removed.', 'success')
     return redirect(url_for('index', view='fixtures'))
 
 
 @app.route('/clear_fixtures', methods=['POST'])
 def clear_fixtures():
-    conn = get_db()
-    pin = request.form.get('pin', '').strip()
-    if not verify_club_or_secretary_pin(conn, pin):
-        conn.close()
-        flash('Incorrect Club PIN (or sign into Secretary Mode). Cannot clear fixtures.', 'error')
+    if not is_secretary() or not verify_csrf_and_origin():
+        flash('Fixtures Secretary login required to clear fixtures.', 'error')
         return redirect(url_for('index', view='fixtures'))
 
+    conn = get_db()
     cursor = conn.cursor()
     cursor.execute('UPDATE calendar_slots SET fixture_id = NULL')
     cursor.execute('DELETE FROM fixtures')
@@ -5134,13 +5206,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                                         </div>
                                         {% endif %}
 
-                                        {% if s.display_address %}
-                                        <div class="away-address-row">
-                                            <span>📍 {{ s.display_address }}</span>
-                                            <a href="{{ s.maps_url }}" target="_blank" rel="noopener noreferrer" class="maps-link">Open in Google Maps</a>
-                                        </div>
-                                        {% endif %}
-
                                         {% if is_secretary and s.internal_notes %}
                                         <div class="slot-internal-note">
                                             <strong>Secretary Note:</strong> {{ s.internal_notes }}
@@ -5162,20 +5227,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                                         <span class="state-badge state-blocked">Blocked</span>
                                     {% endif %}
 
-                                    {% if s.state == 'Confirmed' or (s.state == 'Pending Request' and is_secretary and s.req_id) or is_secretary %}
+                                    {% if (s.state == 'Confirmed' and s.is_played) or (s.state == 'Pending Request' and is_secretary and s.req_id) or is_secretary %}
                                     <div class="slot-actions">
-                                        {% if s.state == 'Confirmed' %}
-                                            {% if s.is_played %}
-                                                <span class="outcome-badge {{ s.match_result_class }}">
-                                                    {{ s.match_result }} &bull; {{ s.hp_disp }}-{{ s.ap_disp }}
-                                                </span>
-                                                <a href="/?view=results" class="btn-action btn-view-scorecard">Scorecard</a>
-                                            {% else %}
-                                                <a href="/?view=record&date={{ s.slot_date }}&opponent={{ s.opponent|urlencode }}&venue={{ s.venue or 'Home' }}&type={{ s.match_type or 'Friendly' }}&fixture_id={{ s.fixture_id or '' }}&calendar_date={{ s.slot_date }}"
-                                                   class="btn-action btn-record-score">
-                                                    Record Score
-                                                </a>
-                                            {% endif %}
+                                        {% if s.state == 'Confirmed' and s.is_played %}
+                                            <span class="outcome-badge {{ s.match_result_class }}">
+                                                {{ s.match_result }} &bull; {{ s.hp_disp }}-{{ s.ap_disp }}
+                                            </span>
                                         {% elif s.state == 'Pending Request' and is_secretary and s.req_id %}
                                             <button type="button" class="btn-action btn-amber"
                                                 data-req-id="{{ s.req_id }}"
@@ -5317,18 +5374,23 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     <!-- ========================================== -->
     {% if active_view == 'fixtures' %}
     <div class="card">
-        <div class="card-header">
-            <h2 class="card-title">Season Fixtures</h2>
+        <div class="card-header" style="align-items:flex-start;">
+            <div>
+                <h2 class="card-title">Season Fixtures</h2>
+                <p style="margin:4px 0 0; font-size:0.86rem; color:var(--muted);">
+                    Click any event below to open full details, directions, and match history.
+                </p>
+            </div>
+            {% if is_secretary %}
             <div style="display:flex; gap:8px; flex-wrap:wrap;">
-                {% if is_secretary %}
                 <button type="button" class="upload-toggle-btn" style="background:var(--primary);" onclick="toggleTeamAddressesBox()">
                     📋 Team Details
                 </button>
-                {% endif %}
                 <button type="button" class="upload-toggle-btn" onclick="toggleUploadBox()">
                     + Add / Upload Fixtures
                 </button>
             </div>
+            {% endif %}
         </div>
 
         {% if is_secretary %}
@@ -5488,6 +5550,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         </div>
         {% endif %}
 
+        {% if is_secretary %}
         <div id="uploadBox" class="upload-section">
             <h3 style="margin-top: 0; font-size: 1rem; color: #0369a1; display: flex; align-items: center; gap: 6px;">
                 <span>📅</span> Add Fixture, Club Event, or Bulk Upload
@@ -5541,13 +5604,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 <label for="fixSingleNotes">Notes (Optional)</label>
                 <input type="text" id="fixSingleNotes" name="notes" placeholder="e.g. Dress code, teas, rink details..." maxlength="500">
 
-                {% if not is_secretary %}
-                <div class="pin-wrapper" style="margin-top: 0; margin-bottom: 12px;">
-                    <label for="fixSinglePin">Club Security PIN / Secretary Passcode</label>
-                    <input type="password" id="fixSinglePin" name="pin" placeholder="Enter PIN to add" required style="margin-bottom: 0;">
-                </div>
-                {% endif %}
-
                 <div style="display: flex; gap: 10px; align-items: center;">
                     <button type="submit" class="btn-submit" style="padding: 10px 16px; font-size: 0.9rem;">💾 Add to Fixtures</button>
                     <button type="button" class="btn-delete-toggle" onclick="toggleUploadBox()">Cancel</button>
@@ -5573,13 +5629,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 <label for="fixtures_text">Or Paste Fixture Lines</label>
                 <textarea id="fixtures_text" name="fixtures_text" rows="5" placeholder="2027-05-13, Overbury, Home, NCL&#10;2027-06-15, Club Finals Day, Home, Club Event"></textarea>
 
-                {% if not is_secretary %}
-                <div class="pin-wrapper" style="margin-top: 0; margin-bottom: 12px;">
-                    <label for="upload_pin">Club Security PIN / Secretary Passcode</label>
-                    <input type="password" id="upload_pin" name="pin" placeholder="Enter PIN to import" required style="margin-bottom: 0;">
-                </div>
-                {% endif %}
-
                 <div style="display: flex; gap: 10px; align-items: center;">
                     <button type="submit" class="btn-submit" style="padding: 10px 16px; font-size: 0.9rem;">
                         📥 Import Fixtures
@@ -5592,31 +5641,35 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             <div style="margin-top: 14px; padding-top: 10px; border-top: 1px dashed var(--border); display: flex; justify-content: flex-end;">
                 <form method="POST" action="/clear_fixtures" style="display: flex; align-items: center; gap: 6px;">
                     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                    {% if not is_secretary %}
-                        <input type="password" name="pin" class="delete-pin-input" placeholder="PIN to clear all" required>
-                    {% endif %}
                     <button type="submit" class="btn-delete-confirm">Clear All Fixtures</button>
                 </form>
             </div>
             {% endif %}
         </div>
+        {% endif %}
 
         {% if not fixtures %}
             <div class="empty-state">
                 <div class="empty-icon">📅</div>
                 <div style="font-weight: 600; font-size: 1rem; color: var(--text);">No fixtures recorded yet</div>
                 <div style="font-size: 0.84rem; margin-top: 4px; margin-bottom: 16px;">
-                    Confirm dates on the 2027 Season Calendar or upload a CSV fixture list.
+                    Confirm dates on the 2027 Season Calendar{% if is_secretary %} or add fixtures above{% endif %}.
                 </div>
                 <div style="display:flex; justify-content:center; gap:10px; flex-wrap:wrap;">
                     <a href="/?view=calendar" class="btn-action btn-primary">🗓️ Open 2027 Calendar</a>
+                    {% if is_secretary %}
                     <button type="button" class="upload-toggle-btn" onclick="toggleUploadBox()">📤 Upload Fixtures</button>
+                    {% endif %}
                 </div>
             </div>
         {% else %}
             {% for f in fixtures %}
             <div class="fixture-item clickable-fixture {% if f.is_played %}fixture-played{% else %}fixture-upcoming{% endif %}"
-                 onclick="openFixtureDetailFromCard(event, '/fixture/{{ f.fixture_id }}')">
+                 role="link"
+                 tabindex="0"
+                 title="Click to open fixture details"
+                 onclick="openFixtureDetailFromCard(event, '/fixture/{{ f.fixture_id }}')"
+                 onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();window.location.href='/fixture/{{ f.fixture_id }}';}">
                 <div class="fixture-row">
                     <div class="fixture-left">
                         <div class="fixture-date">
@@ -5649,12 +5702,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                                 {% endif %}
                             {% endif %}
                         </div>
-                        {% if f.venue_address %}
-                        <div class="away-address-row">
-                            <span>📍 {{ f.venue_address }}</span>
-                            <a href="{{ f.maps_url }}" target="_blank" rel="noopener noreferrer" class="maps-link">Open in Google Maps</a>
-                        </div>
-                        {% endif %}
                         {% if f.display_notes %}
                         <div style="margin-top:4px; font-size:0.82rem; color:#475569;">
                             📝 {{ f.display_notes }}
@@ -5662,31 +5709,17 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                         {% endif %}
                     </div>
 
+                    {% if f.is_played %}
                     <div class="fixture-right">
-                        {% if f.match_type == 'Club Event' %}
-                            <span class="outcome-badge" style="background:#f3e8ff; color:#6b21a8; border:1px solid #d8b4fe;">🏅 Club Event</span>
-                            <a href="/fixture/{{ f.fixture_id }}" class="btn-action btn-view-scorecard">Event Details</a>
-                        {% else %}
-                            {% if f.is_played %}
-                                <span class="outcome-badge {{ f.result_class }}">
-                                    {{ f.result }} &bull; {{ f.hp_disp }} - {{ f.ap_disp }}
-                                </span>
-                            {% else %}
-                                <span class="outcome-badge outcome-scheduled">⏳ Scheduled</span>
-                            {% endif %}
-                            <a href="/fixture/{{ f.fixture_id }}" class="btn-action btn-view-scorecard">Match Details</a>
-                            {% if not f.is_played %}
-                                <a href="/?view=record&date={{ f.fixture_date }}&opponent={{ f.opponent|urlencode }}&venue={{ f.venue }}&type={{ f.match_type }}&fixture_id={{ f.fixture_id }}&calendar_date={{ f.calendar_date or f.fixture_date }}"
-                                   class="btn-action btn-record-score">
-                                    📝 Record Score
-                                </a>
-                            {% endif %}
-                        {% endif %}
+                        <span class="outcome-badge {{ f.result_class }}">
+                            {{ f.result }} &bull; {{ f.hp_disp }} - {{ f.ap_disp }}
+                        </span>
                     </div>
+                    {% endif %}
                 </div>
 
-                <div class="fixture-details-bar" {% if not f.is_played %}style="justify-content:flex-end;"{% endif %}>
-                    {% if f.is_played %}
+                {% if f.is_played %}
+                <div class="fixture-details-bar">
                     <span>
                         Aggregate Shots: <strong>Northwick {{ f.agg_home }} &ndash; {{ f.agg_away }} {{ f.opponent }}</strong>
                         {% set diff = f.agg_home - f.agg_away %}
@@ -5694,17 +5727,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                             ({% if diff > 0 %}+{% endif %}{{ diff }})
                         </span>
                     </span>
-                    {% endif %}
-                    <button type="button" class="btn-delete-toggle" onclick="toggleDelete('fix-{{ f.fixture_id }}')">🗑️ Remove Fixture...</button>
                 </div>
-                <form id="delete-form-fix-{{ f.fixture_id }}" class="delete-form" method="POST" action="/delete_fixture/{{ f.fixture_id }}">
-                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                    {% if not is_secretary %}
-                        <input type="password" name="pin" class="delete-pin-input" placeholder="Club PIN" required>
-                    {% endif %}
-                    <button type="submit" class="btn-delete-confirm">Confirm Remove</button>
-                    <button type="button" class="btn-delete-toggle" onclick="toggleDelete('fix-{{ f.fixture_id }}')" style="color: #64748b;">Cancel</button>
-                </form>
+                {% endif %}
             </div>
             {% endfor %}
         {% endif %}
@@ -5795,12 +5819,15 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                             🗺️ Open in Google Maps
                         </a>
                     {% endif %}
+                    {% if is_secretary %}
                     <button type="button" class="btn-action btn-view-scorecard" onclick="toggleDetailAddressForm()">
                         {% if fixture_detail.venue_address %}✏️ Edit Address{% else %}➕ Add Address{% endif %}
                     </button>
+                    {% endif %}
                 </div>
             </div>
 
+            {% if is_secretary %}
             <form id="detailAddressForm" method="POST" action="/clubs/address/save" style="display:none; margin-top:12px; padding-top:12px; border-top:1px dashed #93c5fd;">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <input type="hidden" name="club_name" value="{{ fixture_detail.opponent }}">
@@ -5810,18 +5837,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 <label for="detailAwayAddrInput" style="color:#1e3a8a;">Ground Address for {{ fixture_detail.opponent }}</label>
                 <input type="text" id="detailAwayAddrInput" name="address" value="{{ fixture_detail.venue_address }}" placeholder="Street, Village/Town, Postcode" maxlength="300">
 
-                {% if not is_secretary %}
-                <div class="pin-wrapper" style="margin-top:0; margin-bottom:10px;">
-                    <label for="detailAwayAddrPin">Club PIN / Secretary Passcode</label>
-                    <input type="password" id="detailAwayAddrPin" name="pin" placeholder="Enter PIN to save address" required style="margin-bottom:0;">
-                </div>
-                {% endif %}
-
                 <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
                     <button type="submit" class="btn-submit" style="width:auto; padding:9px 16px; font-size:0.88rem;">💾 Save Address</button>
                     <button type="button" class="btn-delete-toggle" onclick="toggleDetailAddressForm()">Cancel</button>
                 </div>
             </form>
+            {% endif %}
         </div>
         {% else %}
         <div class="detail-away-box" style="background:#f0fdf4; border-color:#bbf7d0; border-left-color:var(--primary);">
@@ -5838,9 +5859,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <div style="background:#f8faf9; border:1px solid var(--border); border-radius:10px; padding:12px 14px; margin:12px 0; font-size:0.9rem;">
             <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap;">
                 <div class="detail-info-label" style="margin:0;">Event Notes</div>
+                {% if is_secretary %}
                 <button type="button" class="btn-action btn-view-scorecard" onclick="toggleDetailNotesForm()">
                     {% if fixture_detail.display_notes %}✏️ Edit Notes{% else %}➕ Add Notes{% endif %}
                 </button>
+                {% endif %}
             </div>
             {% if fixture_detail.display_notes %}
                 <div style="margin-top:6px; white-space:pre-line;">{{ fixture_detail.display_notes }}</div>
@@ -5848,6 +5871,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 <div style="margin-top:6px; color:var(--muted); font-size:0.85rem;">No notes added for this event yet.</div>
             {% endif %}
 
+            {% if is_secretary %}
             <form id="detailNotesForm" method="POST" action="/fixture/{{ fixture_detail.fixture_id }}/notes" style="display:none; margin-top:12px; padding-top:12px; border-top:1px dashed var(--border);">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <input type="hidden" name="next_url" value="/fixture/{{ fixture_detail.fixture_id }}">
@@ -5855,19 +5879,76 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 <label for="detailNotesInput">Notes for {{ fixture_detail.opponent }}</label>
                 <textarea id="detailNotesInput" name="notes" rows="3" placeholder="e.g. Dress code, teas, rink details, car sharing..." maxlength="500">{{ fixture_detail.display_notes }}</textarea>
 
-                {% if not is_secretary %}
-                <div class="pin-wrapper" style="margin-top:0; margin-bottom:10px;">
-                    <label for="detailNotesPin">Club PIN / Secretary Passcode</label>
-                    <input type="password" id="detailNotesPin" name="pin" placeholder="Enter PIN to save notes" required style="margin-bottom:0;">
-                </div>
-                {% endif %}
-
                 <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
                     <button type="submit" class="btn-submit" style="width:auto; padding:9px 16px; font-size:0.88rem;">💾 Save Notes</button>
                     <button type="button" class="btn-delete-toggle" onclick="toggleDetailNotesForm()">Cancel</button>
                 </div>
             </form>
+            {% endif %}
         </div>
+
+        {% if is_secretary %}
+        <div id="detailEditFixtureWrap" style="display:none; background:#f8fafc; border:1px solid #cbd5e1; border-radius:10px; padding:14px 16px; margin:14px 0;">
+            <div style="font-weight:800; font-size:0.95rem; color:var(--primary); margin-bottom:10px;">✏️ Edit Fixture Details</div>
+            <form id="detailEditFixtureForm" method="POST" action="/fixture/{{ fixture_detail.fixture_id }}/edit">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="next_url" value="/fixture/{{ fixture_detail.fixture_id }}">
+
+                <div class="form-grid-2">
+                    <div>
+                        <label for="detailEditDate">Date *</label>
+                        <input type="date" id="detailEditDate" name="fixture_date" value="{{ fixture_detail.fixture_date }}" required>
+                    </div>
+                    <div>
+                        <label for="detailEditType">Type *</label>
+                        <select id="detailEditType" name="match_type" onchange="toggleDetailEditType()">
+                            <option value="NCL" {% if fixture_detail.match_type == 'NCL' %}selected{% endif %}>🏆 NCL League</option>
+                            <option value="Friendly" {% if fixture_detail.match_type == 'Friendly' %}selected{% endif %}>🤝 Friendly</option>
+                            <option value="Club Event" {% if fixture_detail.match_type == 'Club Event' %}selected{% endif %}>🏅 Club Event</option>
+                        </select>
+                    </div>
+                </div>
+
+                <div class="form-grid-2">
+                    <div>
+                        <label for="detailEditOpp" id="detailEditOppLabel">{% if fixture_detail.match_type == 'Club Event' %}Event Name *{% else %}Opposing Team *{% endif %}</label>
+                        <input type="text" id="detailEditOpp" name="opponent" value="{{ fixture_detail.opponent }}" list="knownClubsList" required maxlength="120">
+                    </div>
+                    <div>
+                        <label for="detailEditVenue">Venue</label>
+                        <select id="detailEditVenue" name="venue" onchange="toggleAwayAddressField('detailEditVenue', 'detailEditAddrWrap')">
+                            <option value="Home" {% if fixture_detail.venue == 'Home' %}selected{% endif %}>🏠 Home (Northwick)</option>
+                            <option value="Away" {% if fixture_detail.venue == 'Away' %}selected{% endif %}>🚌 Away</option>
+                        </select>
+                    </div>
+                </div>
+
+                <div class="form-grid-2">
+                    <div>
+                        <label for="detailEditTime">Start Time</label>
+                        <input type="time" id="detailEditTime" name="start_time" value="{{ fixture_detail.start_time }}">
+                    </div>
+                    <div>
+                        <label for="detailEditFormat">Format / Rinks</label>
+                        <input type="text" id="detailEditFormat" name="format_rinks" value="{{ fixture_detail.format_rinks }}" placeholder="e.g. 4 Rinks Mixed" maxlength="120">
+                    </div>
+                </div>
+
+                <div id="detailEditAddrWrap" {% if fixture_detail.venue != 'Away' %}style="display:none;"{% endif %}>
+                    <label for="detailEditAddr">Away Ground Address</label>
+                    <input type="text" id="detailEditAddr" name="venue_address" value="{% if fixture_detail.venue == 'Away' %}{{ fixture_detail.venue_address }}{% endif %}" placeholder="Street, Village/Town, Postcode" maxlength="300">
+                </div>
+
+                <label for="detailEditNotes">Event Notes</label>
+                <textarea id="detailEditNotes" name="notes" rows="2" placeholder="Optional match or event notes..." maxlength="500">{{ fixture_detail.display_notes }}</textarea>
+
+                <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-top:6px;">
+                    <button type="submit" class="btn-submit" style="width:auto; padding:9px 18px; font-size:0.88rem;">💾 Save Fixture Changes</button>
+                    <button type="button" class="btn-delete-toggle" onclick="toggleDetailEditForm()">Cancel</button>
+                </div>
+            </form>
+        </div>
+        {% endif %}
 
         {% if fixture_detail.is_played %}
         <div style="margin-top:16px;">
@@ -5901,7 +5982,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         </div>
         {% endif %}
 
-        <div style="display:flex; gap:10px; flex-wrap:wrap; margin-top:16px; padding-top:14px; border-top:1px solid var(--border);">
+        <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-top:16px; padding-top:14px; border-top:1px solid var(--border);">
             {% if fixture_detail.match_type != 'Club Event' %}
                 {% if not fixture_detail.is_played %}
                     <a href="/?view=record&date={{ fixture_detail.fixture_date }}&opponent={{ fixture_detail.opponent|urlencode }}&venue={{ fixture_detail.venue }}&type={{ fixture_detail.match_type }}&fixture_id={{ fixture_detail.fixture_id }}&calendar_date={{ fixture_detail.calendar_date or fixture_detail.fixture_date }}"
@@ -5913,7 +5994,24 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 {% endif %}
             {% endif %}
             <a href="/?view=calendar" class="btn-action btn-view-scorecard">🗓️ 2027 Calendar</a>
+
+            {% if is_secretary %}
+            <button type="button" class="btn-action btn-secondary" onclick="toggleDetailEditForm()">
+                ✏️ Edit Fixture
+            </button>
+            <button type="button" class="btn-delete-toggle" onclick="toggleDelete('detail-fix')" style="margin-left:auto;">
+                🗑️ Remove Fixture...
+            </button>
+            {% endif %}
         </div>
+
+        {% if is_secretary %}
+        <form id="delete-form-detail-fix" class="delete-form" method="POST" action="/delete_fixture/{{ fixture_detail.fixture_id }}" style="margin-top:10px; justify-content:flex-end;">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button type="submit" class="btn-delete-confirm">Confirm Remove Fixture</button>
+            <button type="button" class="btn-delete-toggle" onclick="toggleDelete('detail-fix')" style="color:#64748b;">Cancel</button>
+        </form>
+        {% endif %}
     </div>
 
     {% if fixture_detail.match_type != 'Club Event' %}
@@ -7697,6 +7795,32 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             const inp = document.getElementById('detailNotesInput');
             if (inp) inp.focus();
         }
+    }
+
+    function toggleDetailEditForm() {
+        const wrap = document.getElementById('detailEditFixtureWrap');
+        if (!wrap) return;
+        const isHidden = wrap.style.display === 'none' || !wrap.style.display;
+        wrap.style.display = isHidden ? 'block' : 'none';
+        if (isHidden) {
+            toggleDetailEditType();
+            wrap.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        }
+    }
+
+    function toggleDetailEditType() {
+        const sel = document.getElementById('detailEditType');
+        const lbl = document.getElementById('detailEditOppLabel');
+        const opp = document.getElementById('detailEditOpp');
+        if (!sel || !lbl || !opp) return;
+        const isClub = sel.value === 'Club Event';
+        lbl.textContent = isClub ? 'Event Name *' : 'Opposing Team *';
+        if (isClub) {
+            opp.removeAttribute('list');
+        } else {
+            opp.setAttribute('list', 'knownClubsList');
+        }
+        toggleAwayAddressField('detailEditVenue', 'detailEditAddrWrap');
     }
 
     function toggleOldResultsBox() {
