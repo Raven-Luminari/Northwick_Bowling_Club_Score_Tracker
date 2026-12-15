@@ -26,3 +26,9 @@ services:
       - CLUB_PIN=${CLUB_PIN:-}
       # Optional stable session signing key (generate with: python3 -c "import secrets; print(secrets.token_hex(32))")
       - SECRET_KEY=${SECRET_KEY:-}
+      # Optional fixed secret token for visiting Fixtures Secretaries (/invite/<token>)
+      # Leave blank to auto-generate and rotate from Secretary Mode in SQLite
+      - CALENDAR_SHARE_TOKEN=${CALENDAR_SHARE_TOKEN:-}
+      # Optional public base URL for generated invite links (e.g. https://nbc.hideme.uk)
+      - PUBLIC_APP_URL=${PUBLIC_APP_URL:-}
+

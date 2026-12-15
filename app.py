@@ -14,6 +14,7 @@ import re
 import secrets
 import sqlite3
 import sys
+import time
 from datetime import date, datetime, timedelta
 from urllib.parse import quote_plus, urlparse
 
@@ -24,6 +25,7 @@ if os.path.isdir(_LOCAL_PYDEPS) and _LOCAL_PYDEPS not in sys.path:
 from flask import (
     Flask,
     Response,
+    abort,
     flash,
     jsonify,
     redirect,
@@ -239,6 +241,110 @@ def is_secretary() -> bool:
     return bool(session.get('is_secretary', False))
 
 
+_INVITE_FAIL_LOG: dict[str, list[float]] = {}
+_INVITE_RATE_WINDOW_SECS = 900  # 15 minutes
+_INVITE_MAX_FAILS = 20
+
+
+def get_client_ip() -> str:
+    cf_ip = request.headers.get('CF-Connecting-IP', '').strip()
+    if cf_ip:
+        return cf_ip[:64]
+    xff = request.headers.get('X-Forwarded-For', '').strip()
+    if xff:
+        return xff.split(',')[0].strip()[:64]
+    return (request.remote_addr or 'unknown')[:64]
+
+
+def _is_invite_rate_limited(ip: str) -> bool:
+    now = time.time()
+    recent = [ts for ts in _INVITE_FAIL_LOG.get(ip, []) if now - ts < _INVITE_RATE_WINDOW_SECS]
+    if recent:
+        _INVITE_FAIL_LOG[ip] = recent
+    else:
+        _INVITE_FAIL_LOG.pop(ip, None)
+    return len(recent) >= _INVITE_MAX_FAILS
+
+
+def _record_invite_failure(ip: str) -> None:
+    now = time.time()
+    recent = [ts for ts in _INVITE_FAIL_LOG.get(ip, []) if now - ts < _INVITE_RATE_WINDOW_SECS]
+    recent.append(now)
+    _INVITE_FAIL_LOG[ip] = recent[-50:]
+
+
+def get_calendar_share_token(conn) -> tuple[str, str]:
+    """
+    Returns (token, source) where source is 'env' or 'db'.
+    If CALENDAR_SHARE_TOKEN env var is set, it overrides any stored token.
+    Otherwise a cryptographically random URL-safe token is generated once and persisted in SQLite.
+    """
+    env_token = os.environ.get('CALENDAR_SHARE_TOKEN', '').strip()
+    if env_token:
+        return env_token, 'env'
+    row = conn.execute(
+        "SELECT value FROM app_settings WHERE key = 'calendar_share_token'"
+    ).fetchone()
+    if row and (row['value'] or '').strip():
+        return row['value'].strip(), 'db'
+    new_token = secrets.token_urlsafe(24)
+    conn.execute(
+        "INSERT OR IGNORE INTO app_settings (key, value) VALUES ('calendar_share_token', ?)",
+        (new_token,),
+    )
+    conn.commit()
+    row = conn.execute(
+        "SELECT value FROM app_settings WHERE key = 'calendar_share_token'"
+    ).fetchone()
+    return (row['value'].strip() if row else new_token), 'db'
+
+
+def calendar_token_fingerprint(token: str) -> str:
+    return hashlib.sha256(token.encode('utf-8')).hexdigest()[:16]
+
+
+def is_calendar_guest(conn) -> bool:
+    if not session.get('calendar_guest'):
+        return False
+    sess_fp = str(session.get('calendar_guest_fp', '') or '')
+    if not sess_fp:
+        return False
+    active_token, _ = get_calendar_share_token(conn)
+    return hmac.compare_digest(sess_fp, calendar_token_fingerprint(active_token))
+
+
+def can_access_calendar(conn) -> bool:
+    return is_secretary() or is_calendar_guest(conn)
+
+
+def build_calendar_invite_url(token: str) -> str:
+    public_base = os.environ.get('PUBLIC_APP_URL', '').strip().rstrip('/')
+    if public_base:
+        return f"{public_base}/invite/{token}"
+    proto = (
+        request.headers.get('X-Forwarded-Proto', '').split(',')[0].strip()
+        or request.scheme
+        or 'https'
+    )
+    host = (
+        request.headers.get('X-Forwarded-Host', '').split(',')[0].strip()
+        or request.host
+    )
+    return f"{proto}://{host}/invite/{token}"
+
+
+def empty_calendar_data() -> dict:
+    return {
+        'slots': [],
+        'months_grouped': [],
+        'month_grids': [],
+        'pending_requests': [],
+        'counts': {'available': 0, 'pending': 0, 'confirmed': 0, 'club_event': 0, 'blocked': 0},
+        'filtered_total': 0,
+        'fixture_summary_text': '',
+    }
+
+
 def get_csrf_token() -> str:
     token = session.get('csrf_token')
     if not token:
@@ -273,7 +379,17 @@ def verify_csrf_and_origin() -> bool:
 @app.after_request
 def apply_security_headers(response):
     response.headers.setdefault('X-Content-Type-Options', 'nosniff')
-    response.headers.setdefault('Referrer-Policy', 'strict-origin-when-cross-origin')
+    is_private_cal = (
+        request.path.startswith('/invite/')
+        or request.path.startswith('/calendar')
+        or (request.path == '/' and request.args.get('view', '').strip() == 'calendar')
+    )
+    if is_private_cal:
+        response.headers['X-Robots-Tag'] = 'noindex, nofollow, noarchive'
+        response.headers['Referrer-Policy'] = 'no-referrer'
+        response.headers['Cache-Control'] = 'private, no-store'
+    else:
+        response.headers.setdefault('Referrer-Policy', 'strict-origin-when-cross-origin')
     return response
 
 
@@ -1776,13 +1892,20 @@ def index():
         cal_layout = 'list'
 
     conn = get_db()
-    stats = get_season_stats(conn)
-    fixtures = get_fixtures_with_results(conn)
     sec_mode = is_secretary()
+    cal_guest = is_calendar_guest(conn)
+    can_cal = sec_mode or cal_guest
     sec_auth = secretary_auth_status(conn)
 
-    if view not in ('calendar', 'fixtures', 'results', 'record', 'secretaries'):
-        view = 'calendar'
+    if view == 'calendar' and not can_cal:
+        conn.close()
+        abort(404)
+
+    if view not in ('home', 'calendar', 'fixtures', 'results', 'record', 'secretaries'):
+        view = 'home'
+
+    stats = get_season_stats(conn)
+    fixtures = get_fixtures_with_results(conn)
 
     cursor = conn.cursor()
     if filter_type in ('NCL', 'Friendly'):
@@ -1799,6 +1922,25 @@ def index():
         'upcoming': sum(1 for f in fixtures if not f['is_played']),
         'played': sum(1 for f in fixtures if f['is_played']),
     }
+
+    # Build upcoming fixtures preview for the club Home landing page (up to 6 upcoming events)
+    upcoming_fixtures_home = []
+    for f in fixtures:
+        if f.get('is_played'):
+            continue
+        item = dict(f)
+        try:
+            fdt = date.fromisoformat(f['fixture_date'])
+            item['day_num'] = f"{fdt.day:02d}"
+            item['month_year'] = fdt.strftime('%b %Y')
+            item['weekday'] = DAY_FULL_NAMES[fdt.weekday()]
+        except ValueError:
+            item['day_num'] = '--'
+            item['month_year'] = f['fixture_date']
+            item['weekday'] = ''
+        upcoming_fixtures_home.append(item)
+        if len(upcoming_fixtures_home) >= 6:
+            break
 
     # NCL-specific Matches played/remaining calculations
     ncl_fixtures = [f for f in fixtures if f.get('match_type') == 'NCL']
@@ -1823,7 +1965,13 @@ def index():
         'ncl_remaining': ncl_remaining,
     }
 
-    cal_data = get_calendar_2027_data(conn, cal_month, cal_dow, cal_state, sec_mode)
+    cal_data = get_calendar_2027_data(conn, cal_month, cal_dow, cal_state, sec_mode) if can_cal else empty_calendar_data()
+    calendar_invite_url = ''
+    calendar_invite_source = 'db'
+    if sec_mode:
+        tok, calendar_invite_source = get_calendar_share_token(conn)
+        calendar_invite_url = build_calendar_invite_url(tok)
+
     known_clubs = get_known_club_names(conn)
     club_addresses_map = get_club_addresses_map(conn)
     club_secretaries = []
@@ -1871,6 +2019,7 @@ def index():
         open_addresses=(sec_mode and (request.args.get('team_details', '') == '1' or request.args.get('addresses', '') == '1')),
         open_import_old=(request.args.get('import_old', '') == '1'),
         fixtures=fixtures,
+        upcoming_fixtures_home=upcoming_fixtures_home,
         fixture_detail=None,
         h2h_history=None,
         fixture_counts=fixture_counts,
@@ -1892,6 +2041,10 @@ def index():
         cal_layout=cal_layout,
         month_names=MONTH_NAMES,
         is_secretary=sec_mode,
+        is_calendar_guest=cal_guest,
+        can_access_calendar=can_cal,
+        calendar_invite_url=calendar_invite_url,
+        calendar_invite_source=calendar_invite_source,
         sec_auth=sec_auth,
         has_club_pin_or_sec=has_club_pin_or_sec,
         csrf_token=get_csrf_token(),
@@ -1917,8 +2070,15 @@ def fixture_detail_view(fixture_id):
     h2h = get_head_to_head_history(conn, detail['opponent'], exclude_match_id=detail.get('match_id'))
     stats = get_season_stats(conn)
     sec_mode = is_secretary()
+    cal_guest = is_calendar_guest(conn)
+    can_cal = sec_mode or cal_guest
     sec_auth = secretary_auth_status(conn)
-    cal_data = get_calendar_2027_data(conn, 'all', 'target', 'all', sec_mode)
+    cal_data = get_calendar_2027_data(conn, 'all', 'target', 'all', sec_mode) if can_cal else empty_calendar_data()
+    calendar_invite_url = ''
+    calendar_invite_source = 'db'
+    if sec_mode:
+        tok, calendar_invite_source = get_calendar_share_token(conn)
+        calendar_invite_url = build_calendar_invite_url(tok)
     known_clubs = get_known_club_names(conn)
     club_addresses_map = get_club_addresses_map(conn)
     has_club_pin_or_sec = bool(get_env_club_pin() or sec_auth['configured'])
@@ -1935,6 +2095,7 @@ def fixture_detail_view(fixture_id):
         open_addresses=False,
         open_import_old=(request.args.get('import_old', '') == '1'),
         fixtures=[],
+        upcoming_fixtures_home=[],
         fixture_detail=detail,
         h2h_history=h2h,
         fixture_counts={'total': 0, 'upcoming': 0, 'played': 0},
@@ -1956,6 +2117,10 @@ def fixture_detail_view(fixture_id):
         cal_layout='list',
         month_names=MONTH_NAMES,
         is_secretary=sec_mode,
+        is_calendar_guest=cal_guest,
+        can_access_calendar=can_cal,
+        calendar_invite_url=calendar_invite_url,
+        calendar_invite_source=calendar_invite_source,
         sec_auth=sec_auth,
         has_club_pin_or_sec=has_club_pin_or_sec,
         csrf_token=get_csrf_token(),
@@ -2334,8 +2499,51 @@ def health_check():
     return jsonify({'status': 'ok'}), 200
 
 
+@app.route('/robots.txt')
+def robots_txt():
+    body = (
+        "User-agent: *\n"
+        "Disallow: /invite/\n"
+        "Disallow: /calendar\n"
+        "Disallow: /secretary/\n"
+        "Disallow: /api/\n"
+    )
+    return Response(body, mimetype='text/plain; charset=utf-8')
+
+
+@app.route('/invite/<path:token>')
+def calendar_invite_entry(token):
+    """Secret invite link granting visiting Fixtures Secretaries access to the 2027 Calendar only."""
+    ip = get_client_ip()
+    if _is_invite_rate_limited(ip):
+        abort(404)
+
+    candidate = (token or '').strip()
+    if not candidate or len(candidate) > 128 or '/' in candidate:
+        _record_invite_failure(ip)
+        abort(404)
+
+    conn = get_db()
+    active_token, _ = get_calendar_share_token(conn)
+    conn.close()
+
+    if not active_token or not hmac.compare_digest(candidate, active_token):
+        _record_invite_failure(ip)
+        abort(404)
+
+    session.permanent = True
+    session['calendar_guest'] = True
+    session['calendar_guest_fp'] = calendar_token_fingerprint(active_token)
+    return redirect(url_for('index', view='calendar'))
+
+
 @app.route('/calendar')
 def calendar_view():
+    conn = get_db()
+    allowed = can_access_calendar(conn)
+    conn.close()
+    if not allowed:
+        abort(404)
     args = dict(request.args)
     args['view'] = 'calendar'
     return redirect(url_for('index', **args))
@@ -2371,24 +2579,24 @@ def record_view():
 def secretary_setup():
     if not verify_csrf_and_origin():
         flash('Session verification failed. Please refresh and try again.', 'error')
-        return redirect(url_for('index', view='calendar'))
+        return redirect(url_for('index'))
 
     passcode = request.form.get('passcode', '').strip()
     confirm_passcode = request.form.get('confirm_passcode', '').strip()
 
     if len(passcode) < 4:
         flash('Please choose a Secretary passcode of at least 4 characters.', 'error')
-        return redirect(url_for('index', view='calendar'))
+        return redirect(url_for('index'))
     if passcode != confirm_passcode:
         flash('Passcodes do not match. Please try again.', 'error')
-        return redirect(url_for('index', view='calendar'))
+        return redirect(url_for('index'))
 
     conn = get_db()
     auth_info = secretary_auth_status(conn)
     if not auth_info['needs_setup']:
         conn.close()
         flash('Fixtures Secretary passcode is already configured.', 'error')
-        return redirect(url_for('index', view='calendar'))
+        return redirect(url_for('index'))
 
     hashed = hash_passcode(passcode)
     # Atomic first-run claim
@@ -2403,7 +2611,7 @@ def secretary_setup():
 
     if not claimed:
         flash('Fixtures Secretary passcode was already set.', 'error')
-        return redirect(url_for('index', view='calendar'))
+        return redirect(url_for('index'))
 
     session.permanent = True
     session['is_secretary'] = True
@@ -2415,34 +2623,63 @@ def secretary_setup():
 def secretary_login():
     if not verify_csrf_and_origin():
         flash('Session verification failed. Please refresh and try again.', 'error')
-        return redirect(url_for('index', view='calendar'))
+        return redirect(url_for('index'))
 
     passcode = request.form.get('passcode', '').strip()
-    next_view = request.form.get('next_view', 'calendar').strip()
-    if next_view not in ('calendar', 'fixtures', 'results', 'record', 'secretaries'):
-        next_view = 'calendar'
+    next_view = request.form.get('next_view', 'home').strip()
+    if next_view not in ('home', 'calendar', 'fixtures', 'results', 'record', 'secretaries'):
+        next_view = 'home'
 
     conn = get_db()
     ok = verify_secretary_credential(conn, passcode)
+    can_cal = can_access_calendar(conn)
     conn.close()
 
     if not ok:
         flash('Incorrect Fixtures Secretary passcode/PIN.', 'error')
+        if next_view == 'calendar' and not can_cal:
+            return redirect(url_for('index'))
         return redirect(url_for('index', view=next_view))
 
     session.permanent = True
     session['is_secretary'] = True
     flash('Fixtures Secretary Mode unlocked.', 'success')
-    return redirect(url_for('index', view=next_view))
+    target_view = 'calendar' if next_view == 'home' else next_view
+    return redirect(url_for('index', view=target_view))
 
 
 @app.route('/secretary/logout', methods=['POST'])
 def secretary_logout():
     if not verify_csrf_and_origin():
         flash('Session verification failed. Please refresh and try again.', 'error')
-        return redirect(url_for('index', view='calendar'))
+        return redirect(url_for('index'))
     session.pop('is_secretary', None)
+    session.pop('calendar_guest', None)
+    session.pop('calendar_guest_fp', None)
     flash('Signed out of Fixtures Secretary Mode.', 'success')
+    return redirect(url_for('index'))
+
+
+@app.route('/secretary/invite/rotate', methods=['POST'])
+def rotate_calendar_invite():
+    if not is_secretary() or not verify_csrf_and_origin():
+        flash('Fixtures Secretary login required.', 'error')
+        return redirect(url_for('index'))
+
+    if os.environ.get('CALENDAR_SHARE_TOKEN', '').strip():
+        flash('Invite link is currently controlled by the CALENDAR_SHARE_TOKEN environment variable. Update it in Docker/unRAID to rotate.', 'error')
+        return redirect(url_for('index', view='calendar'))
+
+    new_token = secrets.token_urlsafe(24)
+    conn = get_db()
+    conn.execute(
+        "INSERT INTO app_settings (key, value) VALUES ('calendar_share_token', ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (new_token,),
+    )
+    conn.commit()
+    conn.close()
+    flash('Generated a new 2027 Calendar invite link. All previous invite links have been revoked.', 'success')
     return redirect(url_for('index', view='calendar'))
 
 
@@ -2452,6 +2689,12 @@ def secretary_logout():
 
 @app.route('/calendar/request', methods=['POST'])
 def submit_fixture_request():
+    conn_auth = get_db()
+    allowed = can_access_calendar(conn_auth)
+    conn_auth.close()
+    if not allowed:
+        abort(404)
+
     if not verify_csrf_and_origin():
         flash('Session verification failed. Please refresh and submit again.', 'error')
         return redirect(url_for('index', view='calendar'))
@@ -2776,6 +3019,12 @@ def update_calendar_slot():
 @app.route('/calendar/add_date', methods=['POST'])
 def add_calendar_date():
     """Makes a hidden non-match day (Mon/Wed/Fri/Sat) visible on the 2027 calendar as Available."""
+    conn_auth = get_db()
+    allowed = can_access_calendar(conn_auth)
+    conn_auth.close()
+    if not allowed:
+        abort(404)
+
     if not verify_csrf_and_origin():
         flash('Session expired or invalid form submission. Please try again.', 'error')
         return redirect(url_for('index', view='calendar'))
@@ -3003,6 +3252,9 @@ def decline_fixture_request(req_id):
 def export_calendar_ics():
     """Exports all Confirmed 2027 fixtures as a standard RFC 5545 .ics calendar file."""
     conn = get_db()
+    if not can_access_calendar(conn):
+        conn.close()
+        abort(404)
     addr_map = get_club_addresses_map(conn)
     confirmed = conn.execute('''
         SELECT slot_date, opponent, venue, venue_address, match_type, format_rinks, start_time, public_notes
@@ -3081,6 +3333,9 @@ def export_calendar_ics():
 def export_calendar_txt():
     """Exports a clean plain-text summary of confirmed 2027 fixtures."""
     conn = get_db()
+    if not can_access_calendar(conn):
+        conn.close()
+        abort(404)
     cal_data = get_calendar_2027_data(conn, 'all', 'all_days', 'Confirmed', False)
     conn.close()
     return Response(
@@ -3526,24 +3781,40 @@ def delete_match(match_id):
 
 
 HTML_TEMPLATE = """<!DOCTYPE html>
-<html lang="en">
+<html lang="en" style="scroll-behavior:smooth;">
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Northwick Bowling Club — Score Tracker &amp; 2027 Season Calendar</title>
-    <link rel="icon" type="image/png" href="/static/club_crest.png">
+    <title>Northwick Bowling Club</title>
+    <meta name="description" content="Northwick Bowling Club in Blockley Village, Gloucestershire — upcoming fixtures, match results, membership information, and location.">
+    {% if active_view == 'calendar' %}
+    <meta name="robots" content="noindex, nofollow, noarchive">
+    {% endif %}
+    <link rel="icon" type="image/png" href="/static/club_arms.png">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,500;0,600;0,700;1,400;1,500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
     <style>
         :root {
-            --primary: #0b4628;
-            --primary-hover: #08361f;
+            --primary: #1F4432;
+            --primary-hover: #163325;
             --primary-light: #e8f5ed;
+            --navy: #16192F;
+            --ochre: #9C5B1A;
+            --ochre-light: #C9823A;
+            --gold: #FFAF5F;
+            --ivory: #FAF9F6;
+            --ivory-warm: #F2F0EB;
+            --ivory-border: #E5E2DA;
+            --ink: #292524;
+            --ink-muted: #57534E;
             --accent: #ca8a04;
             --accent-bg: #fef9c3;
-            --bg: #f3f6f4;
+            --bg: #FAF9F6;
             --card-bg: #ffffff;
-            --border: #dbe4de;
-            --text: #1b2820;
-            --muted: #5d6e64;
+            --border: #E5E2DA;
+            --text: #16192F;
+            --muted: #57534E;
             --win-bg: #dcfce7;
             --win-text: #166534;
             --loss-bg: #fee2e2;
@@ -3556,7 +3827,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             --ncl-bg: #dbeafe;
             --friendly-color: #7c2d12;
             --friendly-bg: #ffedd5;
-            /* 2027 Calendar Slot States - High-Contrast 4-Colour Scheme */
+            /* Slot States - High-Contrast 4-Colour Scheme */
             --slot-avail-bg: #dcfce7;
             --slot-avail-border: #16a34a;
             --slot-avail-text: #14532d;
@@ -3575,19 +3846,602 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         }
         * { box-sizing: border-box; }
         body {
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-            background: var(--bg);
-            color: var(--text);
+            font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            background: var(--ivory);
+            color: var(--ink);
             margin: 0;
-            padding: 16px 12px 56px;
-            line-height: 1.5;
+            padding: 0;
+            line-height: 1.55;
+            min-height: 100vh;
+            display: flex;
+            flex-direction: column;
+            -webkit-font-smoothing: antialiased;
         }
+        .font-serif {
+            font-family: "Cormorant Garamond", Georgia, Cambria, serif;
+        }
+        .tabular-nums { font-variant-numeric: tabular-nums; }
         .container {
-            max-width: 960px;
+            max-width: 980px;
+            width: 100%;
             margin: 0 auto;
+            padding: 24px 16px 56px;
+            flex: 1;
+        }
+        .home-main {
+            flex: 1;
+            width: 100%;
         }
 
-        /* Clean Minimal Top Bar */
+        /* Unified Heritage Top Bar (Matches northwickbowlingclub.uk) */
+        .site-header {
+            position: sticky;
+            top: 0;
+            z-index: 40;
+            background: rgba(250, 249, 246, 0.96);
+            backdrop-filter: blur(8px);
+            border-bottom: 1px solid var(--ivory-border);
+        }
+        .site-header-inner {
+            max-width: 1152px;
+            margin: 0 auto;
+            padding: 0 24px;
+            height: 64px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 28px;
+        }
+        .site-brand {
+            font-family: "Cormorant Garamond", Georgia, serif;
+            font-size: 1.45rem;
+            font-weight: 600;
+            letter-spacing: -0.015em;
+            color: var(--navy);
+            text-decoration: none;
+            white-space: nowrap;
+            flex-shrink: 0;
+        }
+        .site-brand:hover { color: var(--primary); }
+        .site-nav {
+            display: flex;
+            align-items: center;
+            gap: 24px;
+        }
+        .site-nav-link {
+            font-size: 0.875rem;
+            font-weight: 500;
+            color: var(--ink-muted);
+            text-decoration: none;
+            padding: 4px 0;
+            white-space: nowrap;
+            flex-shrink: 0;
+            border-bottom: 2px solid transparent;
+            transition: color 0.15s ease, border-color 0.15s ease;
+        }
+        .site-nav-link:hover {
+            color: var(--navy);
+            border-bottom-color: var(--ochre-light);
+        }
+        .site-nav-link.active {
+            color: var(--navy);
+            font-weight: 600;
+            border-bottom-color: var(--ochre-light);
+        }
+        .site-header-actions {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            flex-shrink: 0;
+        }
+        .btn-heritage-primary {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            gap: 8px;
+            padding: 10px 20px;
+            font-size: 0.875rem;
+            font-weight: 500;
+            color: var(--ivory);
+            background: var(--navy);
+            border: 1px solid var(--navy);
+            border-radius: 3px;
+            text-decoration: none;
+            cursor: pointer;
+            white-space: nowrap;
+            flex-shrink: 0;
+            transition: background 0.15s ease, border-color 0.15s ease;
+        }
+        .btn-heritage-primary:hover {
+            background: var(--primary);
+            border-color: var(--primary);
+        }
+        .btn-heritage-outline {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            gap: 6px;
+            padding: 10px 18px;
+            font-size: 0.875rem;
+            font-weight: 500;
+            color: var(--navy);
+            background: #ffffff;
+            border: 1px solid var(--ivory-border);
+            border-radius: 3px;
+            text-decoration: none;
+            cursor: pointer;
+            white-space: nowrap;
+            flex-shrink: 0;
+            transition: background 0.15s ease, border-color 0.15s ease;
+        }
+        .btn-heritage-outline:hover {
+            background: var(--ivory-warm);
+            border-color: rgba(22, 25, 47, 0.35);
+        }
+        .mobile-menu-btn {
+            display: none;
+            align-items: center;
+            justify-content: center;
+            width: 44px;
+            height: 44px;
+            background: transparent;
+            border: none;
+            border-radius: 3px;
+            color: var(--navy);
+            font-size: 1.35rem;
+            cursor: pointer;
+        }
+        .mobile-menu-btn:hover { background: var(--ivory-warm); }
+        .mobile-nav-drawer {
+            display: none;
+            background: var(--ivory);
+            border-top: 1px solid var(--ivory-border);
+            padding: 12px 24px 18px;
+        }
+        .mobile-nav-drawer.open { display: block; }
+        .mobile-nav-drawer a,
+        .mobile-nav-drawer button.mobile-nav-item {
+            display: block;
+            width: 100%;
+            text-align: left;
+            padding: 12px 0;
+            font-size: 0.95rem;
+            font-weight: 500;
+            color: var(--navy);
+            text-decoration: none;
+            background: transparent;
+            border: none;
+            border-bottom: 1px solid rgba(229, 226, 218, 0.7);
+            cursor: pointer;
+            font-family: inherit;
+        }
+        .mobile-nav-drawer a:last-of-type { border-bottom: none; }
+
+        /* Home Landing Page Sections (Matching northwickbowlingclub.uk) */
+        .nbc-section {
+            width: 100%;
+            padding: 72px 24px;
+        }
+        .nbc-section-hero {
+            padding: 48px 24px 56px;
+            background: var(--ivory);
+        }
+        .nbc-section-white {
+            background: #ffffff;
+            border-top: 1px solid var(--ivory-border);
+            border-bottom: 1px solid var(--ivory-border);
+        }
+        .nbc-section-ivory { background: var(--ivory); }
+        .nbc-wrap {
+            max-width: 1152px;
+            margin: 0 auto;
+        }
+        .nbc-kicker {
+            font-size: 0.75rem;
+            font-weight: 500;
+            letter-spacing: 0.14em;
+            color: var(--ochre);
+            margin: 0 0 12px;
+        }
+        .nbc-hero-grid {
+            display: grid;
+            grid-template-columns: 5fr 7fr;
+            gap: 44px;
+            align-items: stretch;
+        }
+        .nbc-hero-left {
+            display: flex;
+            flex-direction: column;
+            justify-content: space-between;
+        }
+        .nbc-hero-h1 {
+            font-family: "Cormorant Garamond", Georgia, serif;
+            font-size: clamp(2.45rem, 4.3vw, 3.75rem);
+            font-weight: 600;
+            line-height: 1.06;
+            letter-spacing: -0.015em;
+            color: var(--navy);
+            margin: 0;
+            text-wrap: balance;
+        }
+        .nbc-hero-lead {
+            font-size: 1.05rem;
+            line-height: 1.65;
+            color: var(--ink-muted);
+            margin: 20px 0 0;
+            max-width: 28rem;
+        }
+        .nbc-hero-ctas {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 22px;
+            margin-top: 30px;
+        }
+        .nbc-text-link {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            font-size: 0.9rem;
+            font-weight: 500;
+            color: var(--navy);
+            text-decoration: none;
+            padding: 6px 0;
+        }
+        .nbc-text-link:hover { color: var(--primary); }
+        .nbc-crest-lockup {
+            margin-top: 36px;
+            padding-top: 24px;
+            border-top: 1px solid var(--ivory-border);
+            display: flex;
+            align-items: center;
+            gap: 18px;
+        }
+        .nbc-crest-lockup img {
+            width: 84px;
+            height: 84px;
+            object-fit: contain;
+            flex-shrink: 0;
+        }
+        .nbc-hero-photo-col {
+            display: flex;
+            flex-direction: column;
+        }
+        .nbc-hero-photo-btn {
+            position: relative;
+            display: block;
+            width: 100%;
+            flex: 1;
+            min-height: 360px;
+            padding: 0;
+            border: 1px solid var(--ivory-border);
+            border-radius: 3px;
+            overflow: hidden;
+            background: var(--ivory-warm);
+            cursor: pointer;
+            text-align: left;
+        }
+        .nbc-hero-photo-btn img {
+            width: 100%;
+            height: 100%;
+            min-height: 360px;
+            object-fit: cover;
+            display: block;
+            transition: transform 0.3s ease;
+        }
+        .nbc-hero-photo-btn:hover img { transform: scale(1.015); }
+        .nbc-photo-caption-btn {
+            position: absolute;
+            right: 12px;
+            bottom: 12px;
+            padding: 6px 12px;
+            font-size: 0.75rem;
+            font-weight: 500;
+            color: var(--ivory);
+            background: rgba(22, 25, 47, 0.82);
+            border-radius: 3px;
+        }
+        .nbc-photo-meta {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 12px;
+            margin-top: 10px;
+            font-size: 0.8rem;
+            color: var(--ink-muted);
+        }
+        .nbc-utility-strip {
+            margin: 48px 0 0;
+            padding: 0;
+            border-top: 1px solid var(--ivory-border);
+            border-bottom: 1px solid var(--ivory-border);
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+        }
+        .nbc-utility-item {
+            padding: 20px 24px;
+            border-right: 1px solid var(--ivory-border);
+        }
+        .nbc-utility-item:first-child { padding-left: 0; }
+        .nbc-utility-item:last-child { border-right: none; padding-right: 0; }
+        .nbc-utility-item dt {
+            font-size: 0.75rem;
+            font-weight: 500;
+            color: var(--ink-muted);
+            margin: 0;
+        }
+        .nbc-utility-item dd {
+            font-size: 0.9rem;
+            font-weight: 500;
+            color: var(--navy);
+            margin: 4px 0 0;
+        }
+        .nbc-section-h2 {
+            font-family: "Cormorant Garamond", Georgia, serif;
+            font-size: clamp(2rem, 3.2vw, 2.75rem);
+            font-weight: 600;
+            line-height: 1.12;
+            letter-spacing: -0.015em;
+            color: var(--navy);
+            margin: 0;
+            text-wrap: balance;
+        }
+        .nbc-fixtures-grid {
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 22px;
+            margin-top: 32px;
+        }
+        .nbc-fixture-card {
+            display: flex;
+            flex-direction: column;
+            justify-content: space-between;
+            padding: 22px;
+            background: var(--ivory);
+            border: 1px solid var(--ivory-border);
+            border-radius: 3px;
+            text-decoration: none;
+            color: inherit;
+            transition: border-color 0.15s ease, transform 0.15s ease;
+        }
+        .nbc-fixture-card:hover {
+            border-color: rgba(22, 25, 47, 0.35);
+            transform: translateY(-1px);
+        }
+        .nbc-fixture-card-top {
+            display: flex;
+            align-items: baseline;
+            justify-content: space-between;
+            gap: 12px;
+            padding-bottom: 14px;
+            margin-bottom: 14px;
+            border-bottom: 1px solid var(--ivory-border);
+        }
+        .nbc-fixture-day {
+            font-family: "Cormorant Garamond", Georgia, serif;
+            font-size: 2rem;
+            font-weight: 600;
+            color: var(--navy);
+            line-height: 1;
+        }
+        .nbc-two-col {
+            display: grid;
+            grid-template-columns: 5fr 7fr;
+            gap: 56px;
+            align-items: start;
+        }
+        .nbc-two-col-even {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 56px;
+            align-items: start;
+        }
+        .nbc-arms-card {
+            margin-top: 28px;
+            padding: 32px;
+            background: #ffffff;
+            border: 1px solid var(--ivory-border);
+            border-radius: 3px;
+            text-align: center;
+        }
+        .nbc-arms-card img {
+            width: 164px;
+            height: 164px;
+            object-fit: contain;
+            display: block;
+            margin: 0 auto 20px;
+        }
+        .nbc-numbered-list {
+            list-style: none;
+            margin: 32px 0 0;
+            padding: 0;
+            border-top: 1px solid var(--ivory-border);
+        }
+        .nbc-numbered-list li {
+            display: grid;
+            grid-template-columns: 4fr 8fr;
+            gap: 16px;
+            padding: 18px 0;
+            border-bottom: 1px solid var(--ivory-border);
+            align-items: baseline;
+        }
+        .nbc-dl-list {
+            margin: 28px 0 0;
+            border-top: 1px solid var(--ivory-border);
+        }
+        .nbc-dl-row {
+            padding: 16px 0;
+            border-bottom: 1px solid var(--ivory-border);
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 16px;
+        }
+        .nbc-copy-btn {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 8px 12px;
+            font-size: 0.78rem;
+            font-weight: 500;
+            color: var(--navy);
+            background: var(--ivory-warm);
+            border: 1px solid transparent;
+            border-radius: 3px;
+            cursor: pointer;
+            white-space: nowrap;
+            font-family: inherit;
+        }
+        .nbc-copy-btn:hover { background: var(--ivory-border); }
+        .nbc-social-grid {
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 12px;
+        }
+        .nbc-social-card {
+            display: flex;
+            flex-direction: column;
+            justify-content: space-between;
+            padding: 16px;
+            background: var(--ivory);
+            border: 1px solid var(--ivory-border);
+            border-radius: 3px;
+            text-decoration: none;
+            color: var(--navy);
+            transition: border-color 0.15s ease;
+        }
+        .nbc-social-card:hover { border-color: rgba(22, 25, 47, 0.4); }
+
+        /* Quiet Heritage Footer */
+        .site-footer {
+            background: var(--navy);
+            color: var(--ivory-border);
+            margin-top: auto;
+        }
+        .site-footer-inner {
+            max-width: 1152px;
+            margin: 0 auto;
+            padding: 0 24px;
+        }
+        .site-footer-top {
+            padding: 44px 0;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 28px;
+            flex-wrap: wrap;
+        }
+        .site-footer-brand {
+            display: flex;
+            align-items: center;
+            gap: 16px;
+        }
+        .site-footer-crest {
+            width: 56px;
+            height: 56px;
+            padding: 6px;
+            background: var(--ivory);
+            border-radius: 3px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            flex-shrink: 0;
+        }
+        .site-footer-crest img {
+            width: 100%;
+            height: 100%;
+            object-fit: contain;
+        }
+        .site-footer-nav {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 22px;
+            font-size: 0.875rem;
+        }
+        .site-footer-nav a,
+        .site-footer-nav button {
+            color: rgba(229, 226, 218, 0.86);
+            text-decoration: none;
+            background: transparent;
+            border: none;
+            padding: 0;
+            font-size: 0.875rem;
+            font-family: inherit;
+            cursor: pointer;
+            white-space: nowrap;
+        }
+        .site-footer-nav a:hover,
+        .site-footer-nav button:hover { color: var(--gold); }
+        .site-footer-bottom {
+            padding: 20px 0;
+            border-top: 1px solid rgba(255, 255, 255, 0.12);
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            flex-wrap: wrap;
+            font-size: 0.78rem;
+            color: rgba(229, 226, 218, 0.7);
+        }
+
+        /* Private Calendar Guest & Invite Banners */
+        .guest-cal-banner {
+            background: #f0fdf4;
+            border: 1px solid #bbf7d0;
+            border-radius: 10px;
+            padding: 12px 16px;
+            margin-bottom: 16px;
+            font-size: 0.88rem;
+            color: #14532d;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            flex-wrap: wrap;
+        }
+        .invite-share-card {
+            background: #ffffff;
+            border: 1px solid var(--ivory-border);
+            border-radius: 12px;
+            padding: 14px 16px;
+            margin-bottom: 16px;
+        }
+        .invite-url-row {
+            display: flex;
+            gap: 8px;
+            align-items: center;
+            flex-wrap: wrap;
+            margin-top: 8px;
+        }
+        .invite-url-input {
+            flex: 1;
+            min-width: 240px;
+            font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+            font-size: 0.8rem;
+            background: #f8fafc;
+            border: 1px solid #cbd5e1;
+            border-radius: 6px;
+            padding: 8px 10px;
+            color: var(--navy);
+            margin-bottom: 0 !important;
+        }
+
+        @media (max-width: 900px) {
+            .site-nav, .site-header-desktop-cta { display: none; }
+            .mobile-menu-btn { display: inline-flex; }
+            .nbc-hero-grid,
+            .nbc-two-col,
+            .nbc-two-col-even,
+            .nbc-fixtures-grid { grid-template-columns: 1fr; }
+            .nbc-utility-strip { grid-template-columns: 1fr; }
+            .nbc-utility-item { padding: 14px 0; border-right: none; border-bottom: 1px solid var(--ivory-border); }
+            .nbc-utility-item:last-child { border-bottom: none; }
+            .nbc-numbered-list li { grid-template-columns: 1fr; gap: 4px; }
+            .nbc-social-grid { grid-template-columns: 1fr; }
+        }
+
+        /* Clean Minimal Top Bar (Legacy class hooks retained) */
         .top-bar {
             background: #ffffff;
             border: 1px solid var(--border);
@@ -3842,7 +4696,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         .badge-away { background: #f5f3ff; color: #5b21b6; border: 1px solid #ddd6fe; }
         .badge-target { background: #fef9c3; color: #854d0e; border: 1px solid #fde047; }
 
-        /* 2027 Calendar Slot State Badges */
+        /* Slot State Badges */
         .state-badge {
             display: inline-flex;
             align-items: center;
@@ -4931,27 +5785,371 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     </style>
 </head>
 <body>
-<div class="container">
+    <!-- Unified Heritage Top Navigation Bar (Matches northwickbowlingclub.uk with updated menu items) -->
+    <header class="site-header">
+        <div class="site-header-inner">
+            <a href="/" class="site-brand">Northwick Bowling Club</a>
 
-    <!-- Minimal Top Navigation Bar -->
-    <header class="top-bar">
-        <a href="/?view=calendar" class="top-brand">
-            <img src="/static/club_crest.png" alt="Northwick Bowling Club" class="top-crest">
-            <span>Northwick Bowling Club</span>
-        </a>
-        <nav class="top-nav" aria-label="Main navigation">
-            <a href="/?view=calendar" class="top-nav-link {% if active_view == 'calendar' %}active{% endif %}">2027 Calendar</a>
-            <a href="/?view=fixtures" class="top-nav-link {% if active_view in ('fixtures', 'fixture_detail') %}active{% endif %}">Fixtures</a>
-            <a href="/?view=results" class="top-nav-link {% if active_view == 'results' %}active{% endif %}">Results</a>
-            <a href="/?view=record" class="top-nav-link {% if active_view == 'record' %}active{% endif %}">Record Score</a>
-            {% if is_secretary %}
-            <a href="/?view=secretaries" class="top-nav-link {% if active_view == 'secretaries' %}active{% endif %}">Secretaries</a>
+            <nav class="site-nav" aria-label="Primary">
+                <a href="/?view=fixtures" class="site-nav-link {% if active_view in ('fixtures', 'fixture_detail') %}active{% endif %}">Fixtures</a>
+                <a href="/?view=results" class="site-nav-link {% if active_view == 'results' %}active{% endif %}">Results</a>
+                <a href="/?view=record" class="site-nav-link {% if active_view == 'record' %}active{% endif %}">Record Score</a>
+                <a href="/#membership" class="site-nav-link">Membership</a>
+                <a href="/#location" class="site-nav-link">Find Us</a>
+                {% if can_access_calendar %}
+                <a href="/?view=calendar" class="site-nav-link {% if active_view == 'calendar' %}active{% endif %}">2027 Calendar</a>
+                {% endif %}
+                {% if is_secretary %}
+                <a href="/?view=secretaries" class="site-nav-link {% if active_view == 'secretaries' %}active{% endif %}">Secretaries</a>
+                {% endif %}
+            </nav>
+
+            <div class="site-header-actions">
+                {% if active_view == 'home' or is_secretary %}
+                    <a href="/#membership" class="btn-heritage-primary site-header-desktop-cta">Join the Club</a>
+                {% else %}
+                    <button type="button" class="btn-heritage-primary site-header-desktop-cta" onclick="openModal('secretaryAuthModal')">Secretary Login</button>
+                {% endif %}
+                <button type="button" class="mobile-menu-btn" id="mobileMenuBtn" aria-label="Open navigation menu" aria-expanded="false" onclick="toggleMobileNav()">☰</button>
+            </div>
+        </div>
+
+        <nav id="mobileNavDrawer" class="mobile-nav-drawer" aria-label="Mobile navigation">
+            <a href="/" onclick="toggleMobileNav(false)">Home</a>
+            <a href="/?view=fixtures" onclick="toggleMobileNav(false)">Fixtures</a>
+            <a href="/?view=results" onclick="toggleMobileNav(false)">Results</a>
+            <a href="/?view=record" onclick="toggleMobileNav(false)">Record Score</a>
+            <a href="/#membership" onclick="toggleMobileNav(false)">Membership</a>
+            <a href="/#location" onclick="toggleMobileNav(false)">Find Us</a>
+            {% if can_access_calendar %}
+            <a href="/?view=calendar" onclick="toggleMobileNav(false)">2027 Calendar</a>
             {% endif %}
+            {% if is_secretary %}
+            <a href="/?view=secretaries" onclick="toggleMobileNav(false)">Secretaries</a>
+            {% endif %}
+            <div style="padding-top:12px;">
+                {% if not is_secretary %}
+                <button type="button" class="btn-heritage-primary" style="width:100%;" onclick="toggleMobileNav(false); openModal('secretaryAuthModal')">Secretary Login</button>
+                {% else %}
+                <a href="/#membership" class="btn-heritage-primary" style="width:100%;" onclick="toggleMobileNav(false)">Join the Club</a>
+                {% endif %}
+            </div>
         </nav>
-        {% if not is_secretary %}
-            <button type="button" class="top-sec-btn" onclick="openModal('secretaryAuthModal')">Secretary Login</button>
-        {% endif %}
     </header>
+
+{% if active_view == 'home' %}
+    <!-- ====================================================== -->
+    <!-- HOME LANDING PAGE (MATCHES northwickbowlingclub.uk)    -->
+    <!-- ====================================================== -->
+    <main class="home-main">
+        {% if is_secretary %}
+        <div class="nbc-wrap" style="padding:18px 24px 0;">
+            <div class="secretary-banner" style="margin-bottom:0;">
+                <div class="secretary-banner-title">
+                    <span>Secretary Mode</span>
+                    {% if cal_data.counts.pending > 0 %}
+                        <span class="badge" style="background:#f59e0b; color:#fff;">{{ cal_data.counts.pending }} Pending</span>
+                    {% endif %}
+                </div>
+                <div class="secretary-banner-actions">
+                    <a href="/?view=calendar" class="btn-action btn-dark">2027 Calendar</a>
+                    <button type="button" class="btn-action btn-dark" onclick="openModal('inviteShareModal')">Share Invite Link</button>
+                    <a href="/?view=secretaries" class="btn-action btn-dark">Secretaries</a>
+                    <form method="POST" action="/secretary/logout" style="margin:0;">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                        <button type="submit" class="btn-action btn-danger">Sign Out</button>
+                    </form>
+                </div>
+            </div>
+        </div>
+        {% endif %}
+
+        {% with messages = get_flashed_messages(with_categories=true) %}
+          {% if messages %}
+          <div class="nbc-wrap" style="padding:16px 24px 0;">
+            {% for category, message in messages %}
+              <div class="flash {% if category == 'error' %}flash-error{% endif %}" style="margin-bottom:8px;">
+                <span>{% if category == 'error' %}⚠️{% else %}✅{% endif %}</span>
+                <span>{{ message }}</span>
+              </div>
+            {% endfor %}
+          </div>
+          {% endif %}
+        {% endwith %}
+
+        <!-- Hero Split -->
+        <section class="nbc-section nbc-section-hero">
+            <div class="nbc-wrap">
+                <div class="nbc-hero-grid">
+                    <div class="nbc-hero-left">
+                        <div>
+                            <p class="nbc-kicker">Blockley Village &middot; Gloucestershire</p>
+                            <h1 class="nbc-hero-h1">Welcome to Northwick Bowling Club</h1>
+                            <p class="nbc-hero-lead">
+                                Located in the centre of Blockley Village &mdash; a welcoming Cotswold lawn green for local members, visiting teams, and bowlers of every ability.
+                            </p>
+                            <div class="nbc-hero-ctas">
+                                <a href="#membership" class="btn-heritage-primary">Become a Member</a>
+                                <a href="/?view=fixtures" class="nbc-text-link">View Fixtures &rarr;</a>
+                            </div>
+                        </div>
+
+                        <div class="nbc-crest-lockup">
+                            <img src="/static/club_arms.png" alt="Northwick Coat of Arms">
+                            <div>
+                                <p class="font-serif" style="font-style:italic; font-size:1.05rem; color:var(--navy); margin:0; line-height:1.3;">
+                                    Par Ternis Suppar
+                                </p>
+                                <p class="tabular-nums" style="font-size:0.78rem; color:var(--ink-muted); margin:4px 0 0;">
+                                    Registered Charity &middot; Postcode GL56 9BB
+                                </p>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div id="gallery" class="nbc-hero-photo-col">
+                        <button type="button" class="nbc-hero-photo-btn" onclick="openModal('photoLightboxModal')" aria-label="Open full-size view of the Northwick Bowling Club green">
+                            <img src="/static/green_pavilion.jpeg" alt="A view of the Northwick Bowling Club green and pavilion in Blockley">
+                            <span class="nbc-photo-caption-btn">View Full Green</span>
+                        </button>
+                        <div class="nbc-photo-meta">
+                            <span class="font-serif" style="font-style:italic; font-size:0.9rem;">The Bowling Green &amp; Pavilion, Blockley Village</span>
+                            <span>Gloucestershire &middot; Cotswolds</span>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- 3-Column Operational Utility Strip -->
+                <dl class="nbc-utility-strip">
+                    <div class="nbc-utility-item">
+                        <dt>Location</dt>
+                        <dd class="tabular-nums">Blockley Village &middot; GL56 9BB</dd>
+                    </div>
+                    <div class="nbc-utility-item">
+                        <dt>Club Purpose</dt>
+                        <dd>Registered Charity &middot; Open to All</dd>
+                    </div>
+                    <div class="nbc-utility-item">
+                        <dt>Parking</dt>
+                        <dd>Reserved Grass Parking at Gates</dd>
+                    </div>
+                </dl>
+            </div>
+        </section>
+
+        <!-- Upcoming Fixtures Preview (Live from Club Database) -->
+        <section id="fixtures" class="nbc-section nbc-section-white">
+            <div class="nbc-wrap">
+                <div style="display:flex; flex-wrap:wrap; align-items:flex-end; justify-content:space-between; gap:16px; padding-bottom:28px; border-bottom:1px solid var(--ivory-border);">
+                    <div>
+                        <p class="nbc-kicker">Season Schedule &middot; Live Fixtures</p>
+                        <h2 class="nbc-section-h2">Upcoming Fixtures &amp; Events</h2>
+                    </div>
+                    <div style="display:flex; gap:20px; align-items:center; flex-wrap:wrap;">
+                        <a href="/?view=fixtures" class="nbc-text-link">All Season Fixtures &rarr;</a>
+                        <a href="/?view=results" class="nbc-text-link" style="color:var(--ink-muted);">Match Results &rarr;</a>
+                    </div>
+                </div>
+
+                {% if upcoming_fixtures_home %}
+                <div class="nbc-fixtures-grid">
+                    {% for f in upcoming_fixtures_home %}
+                    <a href="/fixture/{{ f.fixture_id }}" class="nbc-fixture-card">
+                        <div>
+                            <div class="nbc-fixture-card-top">
+                                <div class="tabular-nums" style="display:flex; align-items:baseline; gap:8px;">
+                                    <span class="nbc-fixture-day">{{ f.day_num }}</span>
+                                    <span style="font-size:0.78rem; font-weight:500; color:var(--ink-muted);">{{ f.month_year }}</span>
+                                </div>
+                                <span style="font-size:0.78rem; color:var(--ink-muted);">{{ f.weekday }}</span>
+                            </div>
+                            <h3 class="font-serif" style="font-size:1.45rem; font-weight:600; color:var(--navy); margin:0 0 8px; line-height:1.2;">
+                                {{ f.opponent }}
+                            </h3>
+                            <div style="font-size:0.8rem; color:var(--ink-muted); display:flex; flex-wrap:wrap; gap:6px; align-items:center;">
+                                <span>{{ f.match_type }}</span>
+                                <span aria-hidden="true">&middot;</span>
+                                <span>{% if f.venue == 'Home' %}Home (Blockley){% else %}Away{% endif %}</span>
+                                {% if f.start_time %}
+                                <span aria-hidden="true">&middot;</span>
+                                <span class="tabular-nums">{{ f.start_time }}</span>
+                                {% endif %}
+                            </div>
+                        </div>
+                        <div style="margin-top:16px; font-size:0.8rem; font-weight:500; color:var(--primary);">
+                            View details &rarr;
+                        </div>
+                    </a>
+                    {% endfor %}
+                </div>
+                {% else %}
+                <div style="margin-top:28px; padding:36px 24px; background:var(--ivory); border:1px solid var(--ivory-border); border-radius:3px; text-align:center;">
+                    <p class="font-serif" style="font-size:1.5rem; font-weight:600; color:var(--navy); margin:0 0 6px;">
+                        Season fixtures will appear here
+                    </p>
+                    <p style="font-size:0.88rem; color:var(--ink-muted); margin:0 0 18px;">
+                        Browse the full fixtures schedule or view previous match scorecards.
+                    </p>
+                    <div style="display:flex; justify-content:center; gap:12px; flex-wrap:wrap;">
+                        <a href="/?view=fixtures" class="btn-heritage-primary">View Fixtures</a>
+                        <a href="/?view=results" class="btn-heritage-outline">Match Results</a>
+                    </div>
+                </div>
+                {% endif %}
+            </div>
+        </section>
+
+        <!-- Membership & Heritage -->
+        <section id="membership" class="nbc-section nbc-section-ivory">
+            <div class="nbc-wrap">
+                <div class="nbc-two-col">
+                    <div>
+                        <p class="nbc-kicker">Membership &middot; Registered Charity</p>
+                        <h2 class="nbc-section-h2">Join Our Club</h2>
+
+                        <div class="nbc-arms-card">
+                            <img src="/static/club_arms.png" alt="Northwick Bowling Club Coat of Arms">
+                            <p class="font-serif" style="font-style:italic; font-size:1.15rem; color:var(--navy); line-height:1.55; margin:0;">
+                                &ldquo;To provide bowling facilities for local members, visiting teams, and others in the village who wish to play.&rdquo;
+                            </p>
+                            <p style="font-size:0.78rem; color:var(--ink-muted); margin:12px 0 0;">
+                                Northwick Bowling Club &middot; Blockley
+                            </p>
+                        </div>
+                    </div>
+
+                    <div>
+                        <div style="font-size:1.02rem; color:#44403C; line-height:1.7; max-width:62ch;">
+                            <p style="margin-top:0;">
+                                We welcome bowlers of all abilities, from seasoned players to complete beginners. Membership includes access to our green, participation in club fixtures, and social events.
+                            </p>
+                            <p style="margin-bottom:0;">
+                                As a registered charity, our stated purpose is to provide bowling facilities for local members, visiting teams, and others in the village who wish to play. You can register your interest online by sharing your contact details below.
+                            </p>
+                        </div>
+
+                        <ol class="nbc-numbered-list">
+                            <li>
+                                <span class="font-serif" style="font-size:1.15rem; font-weight:600; color:var(--navy);">01. All Abilities Welcome</span>
+                                <span style="font-size:0.88rem; color:var(--ink-muted); line-height:1.6;">Whether you have bowled for years or are stepping onto a green for the very first time, you will find a warm welcome.</span>
+                            </li>
+                            <li>
+                                <span class="font-serif" style="font-size:1.15rem; font-weight:600; color:var(--navy);">02. Green &amp; Club Fixtures</span>
+                                <span style="font-size:0.88rem; color:var(--ink-muted); line-height:1.6;">Access to our village bowling green throughout the season alongside club matches and fixtures against visiting teams.</span>
+                            </li>
+                            <li>
+                                <span class="font-serif" style="font-size:1.15rem; font-weight:600; color:var(--navy);">03. Village Social Events</span>
+                                <span style="font-size:0.88rem; color:var(--ink-muted); line-height:1.6;">Regular friendly roll-ups, pavilion gatherings, and community social occasions right in the centre of Blockley.</span>
+                            </li>
+                        </ol>
+
+                        <div style="margin-top:32px; display:flex; flex-wrap:wrap; align-items:center; gap:18px;">
+                            <a href="https://forms.cloud.microsoft/r/P1p16perPP" target="_blank" rel="noopener noreferrer" class="btn-heritage-primary">
+                                Enquire or Register &#8599;
+                            </a>
+                            <button type="button" class="btn-heritage-outline" onclick="openModal('visitorPolicyModal')">
+                                Visitor Policy
+                            </button>
+                            <a href="mailto:secretary@northwickbowlingclub.uk" class="nbc-text-link" style="text-decoration:underline; text-underline-offset:4px;">
+                                Email the Club Secretary
+                            </a>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <!-- Find Us & Contacts -->
+        <section id="location" class="nbc-section nbc-section-white">
+            <div class="nbc-wrap">
+                <div class="nbc-two-col-even">
+                    <div>
+                        <p class="nbc-kicker">Visit the Green</p>
+                        <h2 class="nbc-section-h2">Find Us in Blockley</h2>
+                        <p style="font-size:0.98rem; color:var(--ink-muted); line-height:1.65; margin-top:14px;">
+                            Situated in the heart of Blockley Village in the North Cotswolds, with grass parking directly outside the club gates.
+                        </p>
+
+                        <dl class="nbc-dl-list">
+                            <div class="nbc-dl-row">
+                                <div>
+                                    <dt style="font-size:0.75rem; color:var(--ink-muted);">Postcode</dt>
+                                    <dd class="tabular-nums" style="font-size:1rem; font-weight:500; color:var(--navy); margin:2px 0 0;">GL56 9BB</dd>
+                                </div>
+                                <button type="button" class="nbc-copy-btn" onclick="copyTextValue('GL56 9BB', this)">Copy Postcode</button>
+                            </div>
+                            <div class="nbc-dl-row" style="display:block;">
+                                <dt style="font-size:0.75rem; color:var(--ink-muted);">Parking</dt>
+                                <dd style="font-size:0.88rem; color:var(--ink); margin:4px 0 0; line-height:1.6;">Reserved parking is available on the grass in front of the club gates.</dd>
+                            </div>
+                            <div class="nbc-dl-row">
+                                <div>
+                                    <dt style="font-size:0.75rem; color:var(--ink-muted);">Visitor Policy</dt>
+                                    <dd class="tabular-nums" style="font-size:0.88rem; color:var(--ink); margin:2px 0 0;">&pound;3 per day when accompanied by a Full Member</dd>
+                                </div>
+                                <button type="button" class="nbc-copy-btn" onclick="openModal('visitorPolicyModal')">View Policy</button>
+                            </div>
+                        </dl>
+
+                        <div style="margin-top:28px;">
+                            <a href="https://maps.app.goo.gl/PenRF1spJ5hiNSD3A" target="_blank" rel="noopener noreferrer" class="btn-heritage-primary">
+                                View on Google Maps &#8599;
+                            </a>
+                        </div>
+                    </div>
+
+                    <div id="socials">
+                        <p class="nbc-kicker">Get in Touch</p>
+                        <h2 class="nbc-section-h2">Club Contacts &amp; Socials</h2>
+                        <p style="font-size:0.98rem; color:var(--ink-muted); line-height:1.65; margin-top:14px;">
+                            Reach out directly for general membership enquiries, visiting matches, or village updates.
+                        </p>
+
+                        <div class="nbc-dl-list">
+                            <div class="nbc-dl-row">
+                                <div style="min-width:0;">
+                                    <div style="font-size:0.75rem; color:var(--ink-muted);">Club &amp; Fixtures Secretary</div>
+                                    <a href="mailto:secretary@northwickbowlingclub.uk" style="display:block; font-size:0.98rem; font-weight:500; color:var(--navy); margin-top:2px; text-decoration:underline; text-underline-offset:4px;">
+                                        secretary@northwickbowlingclub.uk
+                                    </a>
+                                </div>
+                                <button type="button" class="nbc-copy-btn" onclick="copyTextValue('secretary@northwickbowlingclub.uk', this)">Copy Email</button>
+                            </div>
+                        </div>
+
+                        <div style="margin-top:32px;">
+                            <p class="nbc-kicker" style="margin-bottom:14px;">Community Channels</p>
+                            <div class="nbc-social-grid">
+                                <a href="https://nextdoor.co.uk/g/hkeox2dxh/" target="_blank" rel="noopener noreferrer" class="nbc-social-card">
+                                    <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+                                        <span style="font-size:0.88rem; font-weight:500;">Nextdoor</span>
+                                        <span style="color:var(--ink-muted);">&#8599;</span>
+                                    </div>
+                                    <span style="font-size:0.75rem; color:var(--ink-muted); margin-top:6px;">Village group</span>
+                                </a>
+                                <a href="https://www.facebook.com/groups/1956228275018181/" target="_blank" rel="noopener noreferrer" class="nbc-social-card">
+                                    <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+                                        <span style="font-size:0.88rem; font-weight:500;">Facebook</span>
+                                        <span style="color:var(--ink-muted);">&#8599;</span>
+                                    </div>
+                                    <span style="font-size:0.75rem; color:var(--ink-muted); margin-top:6px;">Club community</span>
+                                </a>
+                                <a href="https://www.instagram.com/northwickbowlingblockley/" target="_blank" rel="noopener noreferrer" class="nbc-social-card">
+                                    <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+                                        <span style="font-size:0.88rem; font-weight:500;">Instagram</span>
+                                        <span style="color:var(--ink-muted);">&#8599;</span>
+                                    </div>
+                                    <span style="font-size:0.75rem; color:var(--ink-muted); margin-top:6px; overflow:hidden; text-overflow:ellipsis;">@northwickbowlingblockley</span>
+                                </a>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </section>
+    </main>
+{% else %}
+<div class="container">
 
     <!-- Secretary Mode Active Bar -->
     {% if is_secretary %}
@@ -4970,6 +6168,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                     <a href="/?view=calendar&dow=all_days" class="btn-action btn-dark">Show All Days</a>
                 {% endif %}
             {% endif %}
+            <button type="button" class="btn-action btn-dark" onclick="openModal('inviteShareModal')">Share 2027 Calendar</button>
             <a href="/?view=secretaries" class="btn-action btn-dark">Secretaries</a>
             <button type="button" class="btn-action btn-dark" onclick="openModal('summaryModal')">Fixture Summary</button>
             <a href="/calendar/export.ics" class="btn-action btn-dark">Download .ics</a>
@@ -4978,6 +6177,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 <button type="submit" class="btn-action btn-danger">Sign Out</button>
             </form>
         </div>
+    </div>
+    {% elif is_calendar_guest and active_view == 'calendar' %}
+    <div class="guest-cal-banner">
+        <span><strong>Visiting Fixtures Secretary Access:</strong> You are viewing Northwick Bowling Club's private 2027 fixture availability calendar. Click any Available date below to propose a fixture.</span>
     </div>
     {% endif %}
 
@@ -5653,14 +6856,18 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 <div class="empty-icon">📅</div>
                 <div style="font-weight: 600; font-size: 1rem; color: var(--text);">No fixtures recorded yet</div>
                 <div style="font-size: 0.84rem; margin-top: 4px; margin-bottom: 16px;">
-                    Confirm dates on the 2027 Season Calendar{% if is_secretary %} or add fixtures above{% endif %}.
+                    {% if is_secretary %}Confirm dates on the 2027 Season Calendar or add fixtures above.{% else %}Season fixtures will appear here once published by the Fixtures Secretary.{% endif %}
                 </div>
+                {% if can_access_calendar or is_secretary %}
                 <div style="display:flex; justify-content:center; gap:10px; flex-wrap:wrap;">
+                    {% if can_access_calendar %}
                     <a href="/?view=calendar" class="btn-action btn-primary">🗓️ Open 2027 Calendar</a>
+                    {% endif %}
                     {% if is_secretary %}
                     <button type="button" class="upload-toggle-btn" onclick="toggleUploadBox()">📤 Upload Fixtures</button>
                     {% endif %}
                 </div>
+                {% endif %}
             </div>
         {% else %}
             {% for f in fixtures %}
@@ -5993,7 +7200,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                     <a href="/?view=results" class="btn-action btn-view-scorecard">All Match Results</a>
                 {% endif %}
             {% endif %}
+            {% if can_access_calendar %}
             <a href="/?view=calendar" class="btn-action btn-view-scorecard">🗓️ 2027 Calendar</a>
+            {% endif %}
 
             {% if is_secretary %}
             <button type="button" class="btn-action btn-secondary" onclick="toggleDetailEditForm()">
@@ -6779,11 +7988,142 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         {% endif %}
     {% endif %}
 
-    <footer>
-        <p>Northwick Bowling Club &bull; <a href="https://northwickbowlingclub.uk/" target="_blank" rel="noopener noreferrer">northwickbowlingclub.uk</a></p>
-    </footer>
+</div>
+{% endif %}
+
+<!-- Quiet Heritage Footer (Matches northwickbowlingclub.uk) -->
+<footer class="site-footer">
+    <div class="site-footer-inner">
+        <div class="site-footer-top">
+            <div class="site-footer-brand">
+                <div class="site-footer-crest">
+                    <img src="/static/club_arms.png" alt="Northwick Coat of Arms">
+                </div>
+                <div>
+                    <p class="font-serif" style="font-size:1.35rem; font-weight:600; color:#ffffff; margin:0; letter-spacing:-0.01em;">
+                        Northwick Bowling Club
+                    </p>
+                    <p class="tabular-nums" style="font-size:0.78rem; color:rgba(229,226,218,0.75); margin:3px 0 0;">
+                        Blockley Village, Gloucestershire &middot; GL56 9BB
+                    </p>
+                </div>
+            </div>
+
+            <nav class="site-footer-nav" aria-label="Footer navigation">
+                <a href="/?view=fixtures">Fixtures</a>
+                <a href="/?view=results">Results</a>
+                <a href="/?view=record">Record Score</a>
+                <a href="/#membership">Membership</a>
+                <a href="/#location">Find Us</a>
+                <button type="button" onclick="openModal('visitorPolicyModal')">Visitor Policy</button>
+                {% if not is_secretary %}
+                <button type="button" onclick="openModal('secretaryAuthModal')">Secretary Login</button>
+                {% endif %}
+            </nav>
+        </div>
+
+        <div class="site-footer-bottom">
+            <p style="margin:0;">&copy; Northwick Bowling Club. All rights reserved.</p>
+            <p class="font-serif" style="font-style:italic; font-size:0.92rem; color:var(--gold); margin:0;">
+                Par Ternis Suppar &middot; Registered Charity
+            </p>
+        </div>
+    </div>
+</footer>
+
+<!-- ====================================================== -->
+<!-- VISITOR POLICY MODAL (Matches northwickbowlingclub.uk) -->
+<!-- ====================================================== -->
+<div class="modal-backdrop" id="visitorPolicyModal" onclick="backdropClose(event, 'visitorPolicyModal')">
+    <div class="modal-box" style="max-width:560px; border-radius:4px;">
+        <div class="modal-header" style="background:#ffffff; color:var(--navy); border-bottom:1px solid var(--ivory-border);">
+            <div>
+                <div style="font-size:0.72rem; font-weight:600; letter-spacing:0.14em; color:var(--ochre); margin-bottom:2px;">Club Rules &middot; Visiting the Green</div>
+                <h3 class="font-serif" style="margin:0; font-size:1.75rem; color:var(--navy);">Visitor Policy</h3>
+            </div>
+            <button type="button" class="modal-close" style="color:var(--ink-muted);" onclick="closeModal('visitorPolicyModal')">&times;</button>
+        </div>
+        <div class="modal-body" style="background:var(--ivory);">
+            <p style="font-size:0.95rem; font-weight:500; color:var(--navy); margin-top:0;">
+                Visitors may be introduced to the Club by Members subject to the Rules of the Club:
+            </p>
+            <ol style="list-style:none; padding:0; margin:16px 0 0; border-top:1px solid var(--ivory-border);">
+                <li style="display:flex; gap:14px; padding:12px 0; border-bottom:1px solid var(--ivory-border); font-size:0.9rem; color:#44403C;">
+                    <span class="font-serif tabular-nums" style="font-size:1.1rem; font-weight:600; color:var(--ochre);">01</span>
+                    <span>Each visitor using the green shall pay &pound;3 per day and must be accompanied by a Full Member.</span>
+                </li>
+                <li style="display:flex; gap:14px; padding:12px 0; border-bottom:1px solid var(--ivory-border); font-size:0.9rem; color:#44403C;">
+                    <span class="font-serif tabular-nums" style="font-size:1.1rem; font-weight:600; color:var(--ochre);">02</span>
+                    <span>Visitors must sign the Visitors&rsquo; book.</span>
+                </li>
+                <li style="display:flex; gap:14px; padding:12px 0; border-bottom:1px solid var(--ivory-border); font-size:0.9rem; color:#44403C;">
+                    <span class="font-serif tabular-nums" style="font-size:1.1rem; font-weight:600; color:var(--ochre);">03</span>
+                    <span>A member may introduce a visitor twice per year &ndash; the visitor is expected to join the club on the third visit.</span>
+                </li>
+                <li style="display:flex; gap:14px; padding:12px 0; border-bottom:1px solid var(--ivory-border); font-size:0.9rem; color:#44403C;">
+                    <span class="font-serif tabular-nums" style="font-size:1.1rem; font-weight:600; color:var(--ochre);">04</span>
+                    <span>Visitors must not pay for any intoxicating liquor served on the premises.</span>
+                </li>
+            </ol>
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; margin-top:20px;">
+                <a href="/#membership" onclick="closeModal('visitorPolicyModal')" style="font-size:0.88rem; font-weight:500; color:var(--navy); text-decoration:underline; text-underline-offset:4px;">Interested in joining the club?</a>
+                <button type="button" class="btn-heritage-primary" onclick="closeModal('visitorPolicyModal')">Close</button>
+            </div>
+        </div>
+    </div>
 </div>
 
+<!-- ====================================================== -->
+<!-- PHOTO LIGHTBOX MODAL                                   -->
+<!-- ====================================================== -->
+<div class="modal-backdrop" id="photoLightboxModal" onclick="backdropClose(event, 'photoLightboxModal')">
+    <div style="max-width:960px; width:94%; position:relative; text-align:center;">
+        <button type="button" onclick="closeModal('photoLightboxModal')" aria-label="Close full-size image" style="position:absolute; top:-42px; right:0; background:rgba(22,25,47,0.85); color:#fff; border:1px solid rgba(255,255,255,0.25); border-radius:3px; padding:6px 12px; font-size:0.85rem; cursor:pointer;">Close &times;</button>
+        <img src="/static/green_pavilion.jpeg" alt="Full view of the Northwick Bowling Club green and pavilion in Blockley Village" style="width:100%; max-height:80vh; object-fit:contain; border-radius:3px; display:block;">
+        <p class="font-serif" style="font-style:italic; color:#FAF9F6; margin:10px 0 0; font-size:0.98rem;">
+            Northwick Bowling Club Green &amp; Pavilion &middot; Blockley, Gloucestershire
+        </p>
+    </div>
+</div>
+
+{% if is_secretary %}
+<!-- ====================================================== -->
+<!-- SECRETARY PRIVATE 2027 CALENDAR INVITE LINK MODAL      -->
+<!-- ====================================================== -->
+<div class="modal-backdrop" id="inviteShareModal" onclick="backdropClose(event, 'inviteShareModal')">
+    <div class="modal-box" style="max-width:540px;">
+        <div class="modal-header">
+            <h3>🔗 Private 2027 Calendar Invite Link</h3>
+            <button type="button" class="modal-close" onclick="closeModal('inviteShareModal')">&times;</button>
+        </div>
+        <div class="modal-body">
+            <p style="font-size:0.88rem; color:var(--muted); margin-top:0;">
+                Share this private link with visiting Fixtures Secretaries so they can view 2027 availability and propose fixture dates. Anyone without this link (or Secretary login) receives a <strong>404 Not Found</strong> page and cannot discover the calendar.
+            </p>
+
+            <label for="calendarInviteUrlInput">Secret Visiting Secretary Link</label>
+            <div class="invite-url-row">
+                <input type="text" id="calendarInviteUrlInput" class="invite-url-input" value="{{ calendar_invite_url }}" readonly onclick="this.select()">
+                <button type="button" class="btn-action btn-primary" onclick="copyInviteLink(this)">📋 Copy Link</button>
+            </div>
+
+            <div style="margin-top:16px; padding-top:14px; border-top:1px dashed var(--border); display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap;">
+                {% if calendar_invite_source == 'env' %}
+                <span style="font-size:0.78rem; color:var(--muted);">Managed by <code>CALENDAR_SHARE_TOKEN</code> environment variable.</span>
+                {% else %}
+                <form method="POST" action="/secretary/invite/rotate" style="margin:0;">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <button type="submit" class="btn-action btn-secondary">🔄 Rotate Invite Link (Revoke Old)</button>
+                </form>
+                {% endif %}
+                <button type="button" class="btn-action btn-neutral" onclick="closeModal('inviteShareModal')">Close</button>
+            </div>
+        </div>
+    </div>
+</div>
+{% endif %}
+
+{% if can_access_calendar %}
 <!-- ====================================================== -->
 <!-- MODAL 1: VISITING CLUB FIXTURE REQUEST                 -->
 <!-- ====================================================== -->
@@ -6900,6 +8240,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         </div>
     </div>
 </div>
+{% endif %}
 
 <!-- ====================================================== -->
 <!-- MODAL 2: SECRETARY LOGIN / FIRST-RUN SETUP             -->
@@ -7177,6 +8518,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 </div>
 {% endif %}
 
+{% if is_secretary %}
 <!-- ====================================================== -->
 <!-- MODAL 6: COPY / EXPORT FIXTURE SUMMARY                 -->
 <!-- ====================================================== -->
@@ -7200,6 +8542,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         </div>
     </div>
 </div>
+{% endif %}
 
 <script type="application/json" id="clubAddressesData">{{ club_addresses_map | tojson }}</script>
 {% if is_secretary %}
@@ -7238,11 +8581,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             const active = document.activeElement;
             const tag = active ? (active.tagName || '').toUpperCase() : '';
             if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-            // Only close the read-only summary modal on Escape; keep data-entry modals open until user clicks Cancel / X
-            const summary = document.getElementById('summaryModal');
-            if (summary && summary.classList.contains('open')) {
-                closeModal('summaryModal');
-            }
+            // Only close read-only modals on Escape; keep data-entry modals open until user clicks Cancel / X
+            ['summaryModal', 'visitorPolicyModal', 'photoLightboxModal', 'inviteShareModal'].forEach(function(mid) {
+                const el = document.getElementById(mid);
+                if (el && el.classList.contains('open')) closeModal(mid);
+            });
         }
     });
 
@@ -7907,6 +9250,38 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
         document.getElementById('previewShots').textContent = 'Northwick ' + totalHomeShots + ' – ' + totalAwayShots + ' Opponent';
         document.getElementById('previewPoints').textContent = 'Northwick ' + homePts + ' – ' + awayPts + ' Opponent (' + (homePts + awayPts) + '/10 pts)';
+    }
+
+    function toggleMobileNav(forceState) {
+        const drawer = document.getElementById('mobileNavDrawer');
+        const btn = document.getElementById('mobileMenuBtn');
+        if (!drawer) return;
+        const shouldOpen = typeof forceState === 'boolean' ? forceState : !drawer.classList.contains('open');
+        drawer.classList.toggle('open', shouldOpen);
+        if (btn) {
+            btn.setAttribute('aria-expanded', shouldOpen ? 'true' : 'false');
+            btn.textContent = shouldOpen ? '✕' : '☰';
+        }
+    }
+
+    function copyTextValue(val, btn) {
+        if (!val) return;
+        const orig = btn ? btn.textContent : '';
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(val).then(function() {
+                if (btn) {
+                    btn.textContent = 'Copied';
+                    setTimeout(function() { btn.textContent = orig; }, 1800);
+                }
+            }).catch(function() {});
+        }
+    }
+
+    function copyInviteLink(btn) {
+        const inp = document.getElementById('calendarInviteUrlInput');
+        if (!inp || !inp.value) return;
+        inp.select();
+        copyTextValue(inp.value, btn);
     }
 </script>
 </body>
