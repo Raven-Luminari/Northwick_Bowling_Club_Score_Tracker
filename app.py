@@ -6445,7 +6445,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                                 We welcome bowlers of all abilities, from seasoned players to complete beginners. Membership includes access to our green, participation in club fixtures, and social events.
                             </p>
                             <p style="margin-bottom:0;">
-                                As a registered charity, our stated purpose is to provide bowling facilities for local members, visiting teams, and others in the village who wish to play. You can register your interest online by sharing your contact details below.
+                                As a registered charity, our stated purpose is to provide bowling facilities for local members, visiting teams, and others in the village who wish to play.
                             </p>
                         </div>
 
@@ -6465,15 +6465,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                         </ol>
 
                         <div style="margin-top:32px; display:flex; flex-wrap:wrap; align-items:center; gap:18px;">
-                            <a href="https://forms.cloud.microsoft/r/P1p16perPP" target="_blank" rel="noopener noreferrer" class="btn-heritage-primary">
-                                Enquire or Register &#8599;
+                            <a href="mailto:secretary@northwickbowlingclub.uk" class="btn-heritage-primary">
+                                Email the Club Secretary
                             </a>
                             <button type="button" class="btn-heritage-outline" onclick="openModal('visitorPolicyModal')">
                                 Visitor Policy
                             </button>
-                            <a href="mailto:secretary@northwickbowlingclub.uk" class="nbc-text-link" style="text-decoration:underline; text-underline-offset:4px;">
-                                Email the Club Secretary
-                            </a>
                         </div>
                     </div>
                 </div>
