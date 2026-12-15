@@ -123,6 +123,14 @@ COMMON_FORMATS = [
     '6 Rinks - County / Gala',
 ]
 
+NEWS_CATEGORIES = [
+    'Club News',
+    'Announcement',
+    'Match Report',
+    'Social Event',
+    'Green Update',
+]
+
 # Opposing teams in alphabetical order
 OPPONENT_TEAMS = [
     "Aston Somerville",
@@ -545,6 +553,22 @@ def init_db():
             outcome TEXT NOT NULL DEFAULT '',
             notes TEXT DEFAULT '',
             created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
+
+    # Latest Club News articles table (managed via Secretary Mode)
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS club_news (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            category TEXT NOT NULL DEFAULT 'Club News',
+            summary TEXT NOT NULL DEFAULT '',
+            body TEXT NOT NULL,
+            published_date TEXT NOT NULL,
+            author TEXT NOT NULL DEFAULT 'Club Secretary',
+            is_pinned INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT DEFAULT CURRENT_TIMESTAMP
         )
     ''')
 
@@ -1867,6 +1891,53 @@ def parse_start_time_hm(time_str: str):
     return None
 
 
+def get_club_news(conn):
+    """Returns all club news items ordered with pinned notices first, then newest date."""
+    rows = conn.execute(
+        '''
+        SELECT id, title, category, summary, body, published_date, author, is_pinned, created_at, updated_at
+        FROM club_news
+        ORDER BY is_pinned DESC, published_date DESC, id DESC
+        '''
+    ).fetchall()
+    items = []
+    for r in rows:
+        raw_date = (r['published_date'] or '').strip()
+        try:
+            dt = date.fromisoformat(raw_date)
+            pretty_date = f"{dt.day} {dt.strftime('%b %Y')}"
+        except ValueError:
+            pretty_date = raw_date
+
+        body_text = (r['body'] or '').strip()
+        summary_text = (r['summary'] or '').strip()
+        if summary_text:
+            excerpt = summary_text
+        else:
+            collapsed = re.sub(r'\s+', ' ', body_text).strip()
+            if len(collapsed) > 185:
+                cut = collapsed[:185].rsplit(' ', 1)[0].rstrip(' ,;:-')
+                excerpt = (cut or collapsed[:185]) + '…'
+            else:
+                excerpt = collapsed
+
+        paragraphs = [p.strip() for p in re.split(r'\r?\n\s*\r?\n|\r?\n', body_text) if p.strip()]
+        items.append({
+            'id': r['id'],
+            'title': r['title'],
+            'category': r['category'] or 'Club News',
+            'summary': summary_text,
+            'excerpt': excerpt,
+            'body': body_text,
+            'paragraphs': paragraphs,
+            'published_date': raw_date,
+            'pretty_date': pretty_date,
+            'author': (r['author'] or 'Club Secretary').strip(),
+            'is_pinned': bool(r['is_pinned']),
+        })
+    return items
+
+
 @app.route('/assets/aistudio/<path:filename>')
 def serve_aistudio_asset(filename):
     return send_from_directory('public/assets/aistudio', filename)
@@ -1995,6 +2066,7 @@ def index():
                     club_secretaries_map[norm_k] = payload
 
     historical_results = get_historical_results(conn)
+    club_news = get_club_news(conn)
     club_addresses = get_club_addresses_list(conn) if sec_mode else []
     has_club_pin_or_sec = bool(get_env_club_pin() or sec_auth['configured'])
     conn.close()
@@ -2014,6 +2086,9 @@ def index():
         current_filter=filter_type,
         matches=matches,
         historical_results=historical_results,
+        club_news=club_news,
+        news_categories=NEWS_CATEGORIES,
+        today_iso=date.today().isoformat(),
         club_addresses=club_addresses,
         club_addresses_map=club_addresses_map,
         open_addresses=(sec_mode and (request.args.get('team_details', '') == '1' or request.args.get('addresses', '') == '1')),
@@ -2090,6 +2165,9 @@ def fixture_detail_view(fixture_id):
         current_filter='all',
         matches=[],
         historical_results=[],
+        club_news=[],
+        news_categories=NEWS_CATEGORIES,
+        today_iso=date.today().isoformat(),
         club_addresses=[],
         club_addresses_map=club_addresses_map,
         open_addresses=False,
@@ -2681,6 +2759,123 @@ def rotate_calendar_invite():
     conn.close()
     flash('Generated a new 2027 Calendar invite link. All previous invite links have been revoked.', 'success')
     return redirect(url_for('index', view='calendar'))
+
+
+# ==========================================
+# CLUB NEWS ROUTES (SECRETARY MODE)
+# ==========================================
+
+@app.route('/news/save', methods=['POST'])
+def save_club_news():
+    next_url = _safe_local_next_url(request.form.get('next_url', ''), '/#news')
+    if not is_secretary() or not verify_csrf_and_origin():
+        flash('Fixtures Secretary login required to manage club news.', 'error')
+        return redirect(next_url)
+
+    news_id_raw = (request.form.get('news_id') or '').strip()
+    title = (request.form.get('title') or '').strip()[:160]
+    category = (request.form.get('category') or 'Club News').strip()
+    if category not in NEWS_CATEGORIES:
+        category = 'Club News'
+    summary = (request.form.get('summary') or '').strip()[:320]
+    body = (request.form.get('body') or '').strip()[:8000]
+    author = (request.form.get('author') or '').strip()[:80] or 'Club Secretary'
+    pub_date_raw = (request.form.get('published_date') or '').strip()
+    is_pinned = 1 if (request.form.get('is_pinned') or '').strip().lower() in ('1', 'true', 'on', 'yes') else 0
+
+    if not title or not body:
+        flash('Please enter both a headline and article text.', 'error')
+        return redirect(next_url)
+
+    if pub_date_raw:
+        try:
+            pub_date = date.fromisoformat(pub_date_raw).isoformat()
+        except ValueError:
+            flash('Invalid publication date format.', 'error')
+            return redirect(next_url)
+    else:
+        pub_date = date.today().isoformat()
+
+    conn = get_db()
+    if news_id_raw:
+        try:
+            news_id = int(news_id_raw)
+        except ValueError:
+            conn.close()
+            flash('Invalid news item identifier.', 'error')
+            return redirect(next_url)
+        cur = conn.execute(
+            '''
+            UPDATE club_news
+            SET title = ?, category = ?, summary = ?, body = ?, published_date = ?,
+                author = ?, is_pinned = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+            ''',
+            (title, category, summary, body, pub_date, author, is_pinned, news_id),
+        )
+        conn.commit()
+        conn.close()
+        if cur.rowcount == 0:
+            flash('News item not found.', 'error')
+        else:
+            flash(f'Updated club news: "{title}".', 'success')
+    else:
+        conn.execute(
+            '''
+            INSERT INTO club_news (title, category, summary, body, published_date, author, is_pinned)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ''',
+            (title, category, summary, body, pub_date, author, is_pinned),
+        )
+        conn.commit()
+        conn.close()
+        flash(f'Published club news: "{title}".', 'success')
+    return redirect(next_url)
+
+
+@app.route('/news/<int:news_id>/pin', methods=['POST'])
+def toggle_club_news_pin(news_id):
+    next_url = _safe_local_next_url(request.form.get('next_url', ''), '/#news')
+    if not is_secretary() or not verify_csrf_and_origin():
+        flash('Fixtures Secretary login required to manage club news.', 'error')
+        return redirect(next_url)
+
+    conn = get_db()
+    row = conn.execute('SELECT id, title, is_pinned FROM club_news WHERE id = ?', (news_id,)).fetchone()
+    if not row:
+        conn.close()
+        flash('News item not found.', 'error')
+        return redirect(next_url)
+    new_pin = 0 if row['is_pinned'] else 1
+    conn.execute(
+        'UPDATE club_news SET is_pinned = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
+        (new_pin, news_id),
+    )
+    conn.commit()
+    conn.close()
+    action_label = 'Pinned' if new_pin else 'Unpinned'
+    flash(f'{action_label} "{row["title"]}".', 'success')
+    return redirect(next_url)
+
+
+@app.route('/news/<int:news_id>/delete', methods=['POST'])
+def delete_club_news(news_id):
+    next_url = _safe_local_next_url(request.form.get('next_url', ''), '/#news')
+    if not is_secretary() or not verify_csrf_and_origin():
+        flash('Fixtures Secretary login required to delete club news.', 'error')
+        return redirect(next_url)
+
+    conn = get_db()
+    row = conn.execute('SELECT title FROM club_news WHERE id = ?', (news_id,)).fetchone()
+    if not row:
+        conn.close()
+        flash('News item not found.', 'error')
+        return redirect(next_url)
+    conn.execute('DELETE FROM club_news WHERE id = ?', (news_id,))
+    conn.commit()
+    conn.close()
+    flash(f'Deleted news item: "{row["title"]}".', 'success')
+    return redirect(next_url)
 
 
 # ==========================================
@@ -4224,6 +4419,130 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             color: var(--navy);
             line-height: 1;
         }
+        /* Latest Club News editorial section */
+        .nbc-news-grid {
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 24px;
+            margin-top: 32px;
+        }
+        .nbc-news-grid--1 {
+            grid-template-columns: 1fr;
+            max-width: 780px;
+        }
+        .nbc-news-grid--2 {
+            grid-template-columns: repeat(2, 1fr);
+        }
+        .nbc-news-card {
+            display: flex;
+            flex-direction: column;
+            justify-content: space-between;
+            padding: 26px;
+            background: #ffffff;
+            border: 1px solid var(--ivory-border);
+            border-radius: 3px;
+            transition: border-color 0.15s ease, transform 0.15s ease;
+        }
+        .nbc-news-card:hover {
+            border-color: rgba(22, 25, 47, 0.35);
+            transform: translateY(-1px);
+        }
+        .nbc-news-card-clickable {
+            cursor: pointer;
+            text-align: left;
+            background: none;
+            border: none;
+            padding: 0;
+            width: 100%;
+            font-family: inherit;
+            color: inherit;
+            display: block;
+        }
+        .nbc-news-meta {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 8px;
+            font-size: 0.78rem;
+            color: var(--ink-muted);
+            padding-bottom: 14px;
+            margin-bottom: 14px;
+            border-bottom: 1px solid var(--ivory-border);
+        }
+        .nbc-news-pinned {
+            color: var(--ochre);
+            font-weight: 600;
+        }
+        .nbc-news-title {
+            font-family: "Cormorant Garamond", Georgia, serif;
+            font-size: 1.55rem;
+            font-weight: 600;
+            color: var(--navy);
+            margin: 0 0 10px;
+            line-height: 1.18;
+            text-wrap: balance;
+        }
+        .nbc-news-excerpt {
+            font-size: 0.9rem;
+            color: #44403C;
+            line-height: 1.65;
+            margin: 0;
+        }
+        .nbc-news-card-footer {
+            margin-top: 20px;
+            padding-top: 14px;
+            border-top: 1px solid var(--ivory-border);
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+            flex-wrap: wrap;
+        }
+        .nbc-news-read-link {
+            font-size: 0.82rem;
+            font-weight: 500;
+            color: var(--primary);
+            background: none;
+            border: none;
+            padding: 0;
+            cursor: pointer;
+            font-family: inherit;
+        }
+        .nbc-news-read-link:hover { text-decoration: underline; text-underline-offset: 4px; }
+        .nbc-news-sec-controls {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            flex-wrap: wrap;
+        }
+        .nbc-news-mini-btn {
+            font-size: 0.74rem;
+            font-weight: 500;
+            color: var(--navy);
+            background: var(--ivory-warm);
+            border: 1px solid var(--ivory-border);
+            border-radius: 3px;
+            padding: 4px 9px;
+            cursor: pointer;
+            font-family: inherit;
+            white-space: nowrap;
+        }
+        .nbc-news-mini-btn:hover { background: var(--ivory-border); }
+        .nbc-news-mini-btn--danger {
+            color: #b91c1c;
+            background: #fef2f2;
+            border-color: #fecaca;
+        }
+        .nbc-news-mini-btn--danger:hover { background: #fee2e2; }
+        .nbc-news-hidden-item { display: none; }
+        .nbc-news-grid.show-all .nbc-news-hidden-item { display: flex; }
+        .nbc-article-body p {
+            margin: 0 0 14px;
+            font-size: 0.96rem;
+            line-height: 1.72;
+            color: #292524;
+        }
+        .nbc-article-body p:last-child { margin-bottom: 0; }
         .nbc-two-col {
             display: grid;
             grid-template-columns: 5fr 7fr;
@@ -4303,7 +4622,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             flex-direction: column;
             justify-content: space-between;
             padding: 16px;
-            background: var(--ivory);
+            background: #ffffff;
             border: 1px solid var(--ivory-border);
             border-radius: 3px;
             text-decoration: none;
@@ -4433,7 +4752,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             .nbc-hero-grid,
             .nbc-two-col,
             .nbc-two-col-even,
-            .nbc-fixtures-grid { grid-template-columns: 1fr; }
+            .nbc-fixtures-grid,
+            .nbc-news-grid,
+            .nbc-news-grid--2 { grid-template-columns: 1fr; }
             .nbc-utility-strip { grid-template-columns: 1fr; }
             .nbc-utility-item { padding: 14px 0; border-right: none; border-bottom: 1px solid var(--ivory-border); }
             .nbc-utility-item:last-child { border-bottom: none; }
@@ -5794,6 +6115,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 <a href="/?view=fixtures" class="site-nav-link {% if active_view in ('fixtures', 'fixture_detail') %}active{% endif %}">Fixtures</a>
                 <a href="/?view=results" class="site-nav-link {% if active_view == 'results' %}active{% endif %}">Results</a>
                 <a href="/?view=record" class="site-nav-link {% if active_view == 'record' %}active{% endif %}">Record Score</a>
+                <a href="/#news" class="site-nav-link">News</a>
                 <a href="/#membership" class="site-nav-link">Membership</a>
                 <a href="/#location" class="site-nav-link">Find Us</a>
                 {% if can_access_calendar %}
@@ -5819,6 +6141,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             <a href="/?view=fixtures" onclick="toggleMobileNav(false)">Fixtures</a>
             <a href="/?view=results" onclick="toggleMobileNav(false)">Results</a>
             <a href="/?view=record" onclick="toggleMobileNav(false)">Record Score</a>
+            <a href="/#news" onclick="toggleMobileNav(false)">Club News</a>
             <a href="/#membership" onclick="toggleMobileNav(false)">Membership</a>
             <a href="/#location" onclick="toggleMobileNav(false)">Find Us</a>
             {% if can_access_calendar %}
@@ -5852,6 +6175,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                     {% endif %}
                 </div>
                 <div class="secretary-banner-actions">
+                    <button type="button" class="btn-action btn-primary" onclick="openNewsEditor()">+ Add News</button>
                     <a href="/?view=calendar" class="btn-action btn-dark">2027 Calendar</a>
                     <button type="button" class="btn-action btn-dark" onclick="openModal('inviteShareModal')">Share Invite Link</button>
                     <a href="/?view=secretaries" class="btn-action btn-dark">Secretaries</a>
@@ -5999,15 +6323,112 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             </div>
         </section>
 
+        <!-- Latest Club News (Managed in Secretary Mode) -->
+        <section id="news" class="nbc-section nbc-section-ivory">
+            <div class="nbc-wrap">
+                <div style="display:flex; flex-wrap:wrap; align-items:flex-end; justify-content:space-between; gap:16px; padding-bottom:28px; border-bottom:1px solid var(--ivory-border);">
+                    <div>
+                        <p class="nbc-kicker">Club Announcements &middot; News &amp; Reports</p>
+                        <h2 class="nbc-section-h2">Latest Club News</h2>
+                    </div>
+                    {% if is_secretary %}
+                    <button type="button" class="btn-heritage-primary" onclick="openNewsEditor()">
+                        + Add News Item
+                    </button>
+                    {% endif %}
+                </div>
+
+                {% if club_news %}
+                <div id="clubNewsGrid" class="nbc-news-grid {% if club_news|length == 1 %}nbc-news-grid--1{% elif club_news|length == 2 %}nbc-news-grid--2{% endif %}">
+                    {% for item in club_news %}
+                    <article class="nbc-news-card {% if loop.index > 6 %}nbc-news-hidden-item{% endif %}">
+                        <button type="button" class="nbc-news-card-clickable" onclick="openNewsReader({{ item.id }})">
+                            <div class="nbc-news-meta tabular-nums">
+                                {% if item.is_pinned %}
+                                <span class="nbc-news-pinned">Pinned</span>
+                                <span aria-hidden="true">&middot;</span>
+                                {% endif %}
+                                <span>{{ item.pretty_date }}</span>
+                                <span aria-hidden="true">&middot;</span>
+                                <span>{{ item.category }}</span>
+                            </div>
+                            <h3 class="nbc-news-title">{{ item.title }}</h3>
+                            <p class="nbc-news-excerpt">{{ item.excerpt }}</p>
+                        </button>
+
+                        <div class="nbc-news-card-footer">
+                            <button type="button" class="nbc-news-read-link" onclick="openNewsReader({{ item.id }})">
+                                Read article &rarr;
+                            </button>
+
+                            {% if is_secretary %}
+                            <div class="nbc-news-sec-controls">
+                                <button type="button" class="nbc-news-mini-btn" onclick="openNewsEditor({{ item.id }})">Edit</button>
+                                <form method="POST" action="/news/{{ item.id }}/pin" style="margin:0;">
+                                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                                    <input type="hidden" name="next_url" value="/#news">
+                                    <button type="submit" class="nbc-news-mini-btn">{% if item.is_pinned %}Unpin{% else %}Pin{% endif %}</button>
+                                </form>
+                                <button type="button" class="nbc-news-mini-btn nbc-news-mini-btn--danger" onclick="toggleNewsDeleteConfirm({{ item.id }})">Delete</button>
+                            </div>
+                            {% endif %}
+                        </div>
+
+                        {% if is_secretary %}
+                        <div id="newsDeleteConfirm-{{ item.id }}" style="display:none; margin-top:12px; padding-top:12px; border-top:1px dashed #fecaca; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;">
+                            <span style="font-size:0.78rem; color:#991b1b;">Delete this news item?</span>
+                            <div style="display:flex; gap:6px;">
+                                <button type="button" class="nbc-news-mini-btn" onclick="toggleNewsDeleteConfirm({{ item.id }}, false)">Cancel</button>
+                                <form method="POST" action="/news/{{ item.id }}/delete" style="margin:0;">
+                                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                                    <input type="hidden" name="next_url" value="/#news">
+                                    <button type="submit" class="nbc-news-mini-btn nbc-news-mini-btn--danger" style="font-weight:700;">Confirm Delete</button>
+                                </form>
+                            </div>
+                        </div>
+                        {% endif %}
+                    </article>
+                    {% endfor %}
+                </div>
+
+                {% if club_news|length > 6 %}
+                <div style="margin-top:26px; text-align:center;">
+                    <button type="button" id="toggleAllNewsBtn" class="btn-heritage-outline" onclick="toggleAllClubNews(this)">
+                        Show all {{ club_news|length }} news items
+                    </button>
+                </div>
+                {% endif %}
+                {% else %}
+                <div style="margin-top:28px; padding:36px 24px; background:#ffffff; border:1px solid var(--ivory-border); border-radius:3px; text-align:center;">
+                    <p class="font-serif" style="font-size:1.5rem; font-weight:600; color:var(--navy); margin:0 0 6px;">
+                        Club updates &amp; news coming soon
+                    </p>
+                    <p style="font-size:0.88rem; color:var(--ink-muted); margin:0 {% if is_secretary %}0 18px{% endif %};">
+                        {% if is_secretary %}
+                            Publish your first club announcement, match report, or green update directly from Secretary Mode.
+                        {% else %}
+                            Check back soon for match reports, green updates, and village social events from the Club Secretary.
+                        {% endif %}
+                    </p>
+                    {% if is_secretary %}
+                    <button type="button" class="btn-heritage-primary" onclick="openNewsEditor()">
+                        + Publish First News Item
+                    </button>
+                    {% endif %}
+                </div>
+                {% endif %}
+            </div>
+        </section>
+
         <!-- Membership & Heritage -->
-        <section id="membership" class="nbc-section nbc-section-ivory">
+        <section id="membership" class="nbc-section nbc-section-white">
             <div class="nbc-wrap">
                 <div class="nbc-two-col">
                     <div>
                         <p class="nbc-kicker">Membership &middot; Registered Charity</p>
                         <h2 class="nbc-section-h2">Join Our Club</h2>
 
-                        <div class="nbc-arms-card">
+                        <div class="nbc-arms-card" style="background:var(--ivory);">
                             <img src="/static/club_arms.png" alt="Northwick Bowling Club Coat of Arms">
                             <p class="font-serif" style="font-style:italic; font-size:1.15rem; color:var(--navy); line-height:1.55; margin:0;">
                                 &ldquo;To provide bowling facilities for local members, visiting teams, and others in the village who wish to play.&rdquo;
@@ -6060,7 +6481,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         </section>
 
         <!-- Find Us & Contacts -->
-        <section id="location" class="nbc-section nbc-section-white">
+        <section id="location" class="nbc-section nbc-section-ivory">
             <div class="nbc-wrap">
                 <div class="nbc-two-col-even">
                     <div>
@@ -6168,6 +6589,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                     <a href="/?view=calendar&dow=all_days" class="btn-action btn-dark">Show All Days</a>
                 {% endif %}
             {% endif %}
+            <button type="button" class="btn-action btn-primary" onclick="openNewsEditor()">+ Add News</button>
             <button type="button" class="btn-action btn-dark" onclick="openModal('inviteShareModal')">Share 2027 Calendar</button>
             <a href="/?view=secretaries" class="btn-action btn-dark">Secretaries</a>
             <button type="button" class="btn-action btn-dark" onclick="openModal('summaryModal')">Fixture Summary</button>
@@ -8013,6 +8435,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 <a href="/?view=fixtures">Fixtures</a>
                 <a href="/?view=results">Results</a>
                 <a href="/?view=record">Record Score</a>
+                <a href="/#news">Club News</a>
                 <a href="/#membership">Membership</a>
                 <a href="/#location">Find Us</a>
                 <button type="button" onclick="openModal('visitorPolicyModal')">Visitor Policy</button>
@@ -8086,7 +8509,96 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     </div>
 </div>
 
+<!-- ====================================================== -->
+<!-- CLUB NEWS ARTICLE READER MODAL                         -->
+<!-- ====================================================== -->
+{% if active_view == 'home' %}
+<script type="application/json" id="clubNewsData">{{ club_news | tojson }}</script>
+<div class="modal-backdrop" id="newsArticleModal" onclick="backdropClose(event, 'newsArticleModal')">
+    <div class="modal-box" style="max-width:640px; border-radius:4px;">
+        <div class="modal-header" style="background:#ffffff; color:var(--navy); border-bottom:1px solid var(--ivory-border);">
+            <div style="min-width:0; padding-right:12px;">
+                <div id="newsReaderMeta" class="tabular-nums" style="font-size:0.75rem; font-weight:600; letter-spacing:0.08em; color:var(--ochre); margin-bottom:4px;"></div>
+                <h3 id="newsReaderTitle" class="font-serif" style="margin:0; font-size:1.85rem; line-height:1.15; color:var(--navy);"></h3>
+            </div>
+            <button type="button" class="modal-close" style="color:var(--ink-muted);" onclick="closeModal('newsArticleModal')">&times;</button>
+        </div>
+        <div class="modal-body" style="background:var(--ivory);">
+            <div id="newsReaderBody" class="nbc-article-body"></div>
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; margin-top:24px; padding-top:16px; border-top:1px solid var(--ivory-border);">
+                <span id="newsReaderAuthor" style="font-size:0.82rem; color:var(--ink-muted);"></span>
+                <div style="display:flex; align-items:center; gap:10px;">
+                    {% if is_secretary %}
+                    <button type="button" id="newsReaderEditBtn" class="btn-heritage-outline">Edit Article</button>
+                    {% endif %}
+                    <button type="button" class="btn-heritage-primary" onclick="closeModal('newsArticleModal')">Close</button>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+{% endif %}
+
 {% if is_secretary %}
+<!-- ====================================================== -->
+<!-- SECRETARY CLUB NEWS EDITOR MODAL                       -->
+<!-- ====================================================== -->
+<div class="modal-backdrop" id="newsEditorModal">
+    <div class="modal-box" style="max-width:620px; border-radius:4px;">
+        <div class="modal-header" style="background:#ffffff; color:var(--navy); border-bottom:1px solid var(--ivory-border);">
+            <div>
+                <div style="font-size:0.72rem; font-weight:600; letter-spacing:0.12em; color:var(--ochre); margin-bottom:2px;">Secretary Mode &middot; Club News</div>
+                <h3 id="newsEditorHeading" class="font-serif" style="margin:0; font-size:1.7rem; color:var(--navy);">Publish Club News</h3>
+            </div>
+            <button type="button" class="modal-close" style="color:var(--ink-muted);" onclick="closeModal('newsEditorModal')">&times;</button>
+        </div>
+        <div class="modal-body" style="background:var(--ivory);">
+            <form method="POST" action="/news/save" id="newsEditorForm">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="next_url" value="/#news">
+                <input type="hidden" name="news_id" id="newsEditId" value="">
+
+                <label for="newsEditTitle">Headline *</label>
+                <input type="text" id="newsEditTitle" name="title" placeholder="e.g. Green Opening Day &amp; Roll-Up — Saturday 25 April" required maxlength="160">
+
+                <div class="form-row-2">
+                    <div>
+                        <label for="newsEditCategory">Category</label>
+                        <select id="newsEditCategory" name="category">
+                            {% for cat in news_categories %}
+                            <option value="{{ cat }}">{{ cat }}</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+                    <div>
+                        <label for="newsEditDate">Publication Date *</label>
+                        <input type="date" id="newsEditDate" name="published_date" value="{{ today_iso }}" required>
+                    </div>
+                </div>
+
+                <label for="newsEditAuthor">Author / Signed By</label>
+                <input type="text" id="newsEditAuthor" name="author" value="Club Secretary" placeholder="Club Secretary" maxlength="80">
+
+                <label for="newsEditSummary">Short Summary <span style="font-weight:400; color:var(--ink-muted);">(optional — shown on homepage card; auto-generated if blank)</span></label>
+                <input type="text" id="newsEditSummary" name="summary" placeholder="One or two sentences summarising this update…" maxlength="320">
+
+                <label for="newsEditBody">Article Text *</label>
+                <textarea id="newsEditBody" name="body" rows="7" placeholder="Write your announcement, match report, or green update here. Blank lines create new paragraphs." required maxlength="8000" style="width:100%; resize:vertical; font-family:inherit;"></textarea>
+
+                <label style="display:flex; align-items:center; gap:8px; margin-top:12px; cursor:pointer; font-weight:500;">
+                    <input type="checkbox" id="newsEditPinned" name="is_pinned" value="1" style="width:auto; margin:0;">
+                    <span>Pin to top of Latest Club News</span>
+                </label>
+
+                <div style="display:flex; justify-content:flex-end; gap:10px; flex-wrap:wrap; margin-top:20px; padding-top:14px; border-top:1px solid var(--ivory-border);">
+                    <button type="button" class="btn-heritage-outline" onclick="closeModal('newsEditorModal')">Cancel</button>
+                    <button type="submit" id="newsEditorSubmitBtn" class="btn-heritage-primary">Publish News</button>
+                </div>
+            </form>
+        </div>
+    </div>
+</div>
+
 <!-- ====================================================== -->
 <!-- SECRETARY PRIVATE 2027 CALENDAR INVITE LINK MODAL      -->
 <!-- ====================================================== -->
@@ -8582,7 +9094,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             const tag = active ? (active.tagName || '').toUpperCase() : '';
             if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
             // Only close read-only modals on Escape; keep data-entry modals open until user clicks Cancel / X
-            ['summaryModal', 'visitorPolicyModal', 'photoLightboxModal', 'inviteShareModal'].forEach(function(mid) {
+            ['summaryModal', 'visitorPolicyModal', 'photoLightboxModal', 'inviteShareModal', 'newsArticleModal'].forEach(function(mid) {
                 const el = document.getElementById(mid);
                 if (el && el.classList.contains('open')) closeModal(mid);
             });
@@ -9282,6 +9794,128 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         if (!inp || !inp.value) return;
         inp.select();
         copyTextValue(inp.value, btn);
+    }
+
+    function getClubNewsList() {
+        const el = document.getElementById('clubNewsData');
+        if (!el) return [];
+        try {
+            const parsed = JSON.parse(el.textContent || '[]');
+            return Array.isArray(parsed) ? parsed : [];
+        } catch (e) {
+            return [];
+        }
+    }
+
+    function openNewsReader(newsId) {
+        const list = getClubNewsList();
+        const item = list.find(function(n) { return Number(n.id) === Number(newsId); });
+        if (!item) return;
+
+        const metaEl = document.getElementById('newsReaderMeta');
+        const titleEl = document.getElementById('newsReaderTitle');
+        const bodyEl = document.getElementById('newsReaderBody');
+        const authorEl = document.getElementById('newsReaderAuthor');
+        const editBtn = document.getElementById('newsReaderEditBtn');
+
+        if (metaEl) {
+            const parts = [];
+            if (item.is_pinned) parts.push('Pinned');
+            if (item.pretty_date) parts.push(item.pretty_date);
+            if (item.category) parts.push(item.category);
+            metaEl.textContent = parts.join(' · ');
+        }
+        if (titleEl) titleEl.textContent = item.title || '';
+        if (bodyEl) {
+            bodyEl.textContent = '';
+            const paras = (Array.isArray(item.paragraphs) && item.paragraphs.length)
+                ? item.paragraphs
+                : [item.body || ''];
+            paras.forEach(function(text) {
+                if (!text) return;
+                const p = document.createElement('p');
+                p.textContent = text;
+                bodyEl.appendChild(p);
+            });
+        }
+        if (authorEl) {
+            authorEl.textContent = item.author ? ('Posted by ' + item.author) : '';
+        }
+        if (editBtn) {
+            editBtn.onclick = function() {
+                closeModal('newsArticleModal');
+                openNewsEditor(item.id);
+            };
+        }
+        openModal('newsArticleModal');
+    }
+
+    function openNewsEditor(newsId) {
+        const modal = document.getElementById('newsEditorModal');
+        if (!modal) return;
+
+        const headingEl = document.getElementById('newsEditorHeading');
+        const submitEl = document.getElementById('newsEditorSubmitBtn');
+        const idEl = document.getElementById('newsEditId');
+        const titleEl = document.getElementById('newsEditTitle');
+        const catEl = document.getElementById('newsEditCategory');
+        const dateEl = document.getElementById('newsEditDate');
+        const authorEl = document.getElementById('newsEditAuthor');
+        const summaryEl = document.getElementById('newsEditSummary');
+        const bodyEl = document.getElementById('newsEditBody');
+        const pinEl = document.getElementById('newsEditPinned');
+
+        let item = null;
+        if (newsId !== undefined && newsId !== null) {
+            const list = getClubNewsList();
+            item = list.find(function(n) { return Number(n.id) === Number(newsId); }) || null;
+        }
+
+        if (item) {
+            if (headingEl) headingEl.textContent = 'Edit Club News';
+            if (submitEl) submitEl.textContent = 'Save Changes';
+            if (idEl) idEl.value = String(item.id);
+            if (titleEl) titleEl.value = item.title || '';
+            if (catEl) catEl.value = item.category || 'Club News';
+            if (dateEl) dateEl.value = item.published_date || dateEl.defaultValue;
+            if (authorEl) authorEl.value = item.author || 'Club Secretary';
+            if (summaryEl) summaryEl.value = item.summary || '';
+            if (bodyEl) bodyEl.value = item.body || '';
+            if (pinEl) pinEl.checked = !!item.is_pinned;
+        } else {
+            if (headingEl) headingEl.textContent = 'Publish Club News';
+            if (submitEl) submitEl.textContent = 'Publish News';
+            if (idEl) idEl.value = '';
+            if (titleEl) titleEl.value = '';
+            if (catEl) catEl.selectedIndex = 0;
+            if (dateEl) dateEl.value = dateEl.defaultValue;
+            if (authorEl) authorEl.value = 'Club Secretary';
+            if (summaryEl) summaryEl.value = '';
+            if (bodyEl) bodyEl.value = '';
+            if (pinEl) pinEl.checked = false;
+        }
+
+        openModal('newsEditorModal');
+        if (titleEl) {
+            setTimeout(function() { titleEl.focus(); }, 60);
+        }
+    }
+
+    function toggleNewsDeleteConfirm(newsId, forceState) {
+        const box = document.getElementById('newsDeleteConfirm-' + newsId);
+        if (!box) return;
+        const show = typeof forceState === 'boolean' ? forceState : (box.style.display === 'none' || !box.style.display);
+        box.style.display = show ? 'flex' : 'none';
+    }
+
+    function toggleAllClubNews(btn) {
+        const grid = document.getElementById('clubNewsGrid');
+        if (!grid) return;
+        const expanded = grid.classList.toggle('show-all');
+        if (btn) {
+            const total = grid.querySelectorAll('.nbc-news-card').length;
+            btn.textContent = expanded ? 'Show fewer news items' : ('Show all ' + total + ' news items');
+        }
     }
 </script>
 </body>
