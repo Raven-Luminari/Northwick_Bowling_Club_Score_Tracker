@@ -89,6 +89,7 @@ DB_PATH = os.environ.get("DB_PATH", os.path.join(_DATA_DIR, "ncl_bowls.db"))
 DEFAULT_SEASON_YEAR = 2027
 SEASON_2027_START = date(2027, 4, 29)
 HOME_GROUND_ADDRESS = "Northwick Bowling Club, Blockley, Moreton-in-Marsh, GL56 9BB"
+DEFAULT_FIXTURE_NOTES = "4 Rinks of Triples Format. Grey trousers/skirt/shorts & club colours top"
 SEASON_2027_END = date(2027, 9, 30)
 TARGET_WEEKDAYS = {6, 1, 3}  # Sunday (6), Tuesday (1), Thursday (3)
 DAY_NAMES = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
@@ -2254,7 +2255,11 @@ def index():
         conn.close()
         abort(404)
 
-    if view not in ('home', 'calendar', 'fixtures', 'results', 'record', 'secretaries'):
+    if view == 'danger' and not sec_mode:
+        conn.close()
+        abort(404)
+
+    if view not in ('home', 'calendar', 'fixtures', 'results', 'record', 'secretaries', 'danger'):
         view = 'home'
 
     stats = get_season_stats(conn)
@@ -2388,6 +2393,7 @@ def index():
         stats=stats,
         opponent_teams=OPPONENT_TEAMS,
         known_clubs=known_clubs,
+        default_fixture_notes=DEFAULT_FIXTURE_NOTES,
         club_secretaries=club_secretaries,
         club_secretaries_map=club_secretaries_map,
         secretaries_filled_count=secretaries_filled_count,
@@ -2483,6 +2489,7 @@ def fixture_detail_view(fixture_id):
         stats=stats,
         opponent_teams=OPPONENT_TEAMS,
         known_clubs=known_clubs,
+        default_fixture_notes=DEFAULT_FIXTURE_NOTES,
         club_secretaries=[],
         club_secretaries_map=club_secretaries_map,
         secretaries_filled_count=0,
@@ -3297,6 +3304,8 @@ def submit_fixture_request():
 
     slot_date = request.form.get('slot_date', '').strip()
     visiting_club = request.form.get('visiting_club', '').strip()[:120]
+    if not visiting_club or visiting_club == '__other__':
+        visiting_club = request.form.get('visiting_club_custom', '').strip()[:120]
     contact_name = request.form.get('contact_name', '').strip()[:120]
     contact_email = request.form.get('contact_email', '').strip()[:160]
     contact_phone = request.form.get('contact_phone', '').strip()[:40]
@@ -3458,6 +3467,8 @@ def update_calendar_slot():
         venue_preference = 'Either'
 
     opponent = request.form.get('opponent', '').strip()[:120]
+    if not opponent or opponent == '__other__':
+        opponent = request.form.get('opponent_custom', '').strip()[:120]
     venue = request.form.get('venue', 'Home').strip()
     if venue not in ('Home', 'Away', 'Flexible', ''):
         venue = 'Home'
@@ -4320,6 +4331,8 @@ def add_single_fixture():
 
     fixture_date = normalize_match_date(request.form.get('fixture_date', '').strip())
     opponent = request.form.get('opponent', '').strip()[:120]
+    if not opponent or opponent == '__other__':
+        opponent = request.form.get('opponent_custom', '').strip()[:120]
     venue = 'Away' if request.form.get('venue', 'Home').strip() == 'Away' else 'Home'
     match_type = request.form.get('match_type', 'NCL').strip()
     if match_type in ('Club', 'Club Event'):
@@ -6587,6 +6600,42 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             color: var(--primary);
             margin-bottom: 8px;
         }
+        .danger-area-card {
+            background: #fff;
+            border: 1.5px solid #fecaca;
+            border-top: 4px solid #dc2626;
+            border-radius: 14px;
+            padding: 20px 22px;
+            margin-bottom: 18px;
+        }
+        .danger-area-banner {
+            background: #fef2f2;
+            border: 1px solid #fecaca;
+            border-radius: 10px;
+            padding: 12px 14px;
+            color: #991b1b;
+            font-size: 0.88rem;
+            margin-bottom: 16px;
+        }
+        .footer-danger-link {
+            color: #fca5a5 !important;
+            border-left: 1px solid rgba(255,255,255,0.22);
+            padding-left: 14px;
+            margin-left: 4px;
+            font-weight: 700 !important;
+        }
+        .footer-danger-link:hover {
+            color: #fee2e2 !important;
+        }
+        .mobile-danger-section {
+            margin-top: 12px;
+            padding-top: 12px;
+            border-top: 1px dashed #fca5a5;
+        }
+        .mobile-danger-link {
+            color: #b91c1c !important;
+            font-weight: 700 !important;
+        }
 
         footer {
             text-align: center;
@@ -6649,6 +6698,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 <a href="/#membership" class="btn-heritage-primary" style="width:100%;" onclick="toggleMobileNav(false)">Join the Club</a>
                 {% endif %}
             </div>
+            {% if is_secretary %}
+            <div class="mobile-danger-section">
+                <a href="/?view=danger" class="mobile-danger-link" onclick="toggleMobileNav(false)">⚠️ Danger Area</a>
+            </div>
+            {% endif %}
         </nav>
     </header>
 
@@ -6671,7 +6725,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                     <a href="/?view=calendar" class="btn-action btn-dark">{{ active_season_year }} Calendar</a>
                     <button type="button" class="btn-action btn-dark" onclick="openModal('inviteShareModal')">Share Invite Link</button>
                     <a href="/?view=secretaries" class="btn-action btn-dark">Secretaries</a>
-                    <button type="button" class="btn-action btn-dark" onclick="openModal('seasonRolloverModal')">End {{ active_season_year }} Season</button>
                     <form method="POST" action="/secretary/logout" style="margin:0;">
                         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                         <button type="submit" class="btn-action btn-danger">Sign Out</button>
@@ -7084,7 +7137,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             <a href="/?view=secretaries" class="btn-action btn-dark">Secretaries</a>
             <button type="button" class="btn-action btn-dark" onclick="openModal('summaryModal')">Fixture Summary</button>
             <a href="/calendar/export.ics" class="btn-action btn-dark">Download .ics</a>
-            <button type="button" class="btn-action btn-dark" onclick="openModal('seasonRolloverModal')">End {{ active_season_year }} Season</button>
             <form method="POST" action="/secretary/logout" style="margin:0;">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <button type="submit" class="btn-action btn-danger">Sign Out</button>
@@ -7177,7 +7229,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                             {{ req.visiting_club }} &mdash; <span style="color:var(--primary);">{{ req.pretty_date }}</span>{% if req.proposed_time %} <span style="color:#92400e;">&bull; 🕒 {{ req.proposed_time }}</span>{% endif %}
                         </div>
                         <div style="font-size:0.8rem; color:var(--muted);">
-                            Submitted: {{ req.created_at }} &bull; Venue Preference: <strong>{{ req.preferred_venue }}</strong>
+                            Submitted: {{ req.created_at }} &bull; Venue: <strong>{{ req.preferred_venue }}</strong>
                         </div>
                     </div>
                     <div style="display:flex; gap:8px; flex-wrap:wrap;">
@@ -7213,7 +7265,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                     {% if req.contact_phone %}<div><strong>Phone:</strong> {{ req.contact_phone }}</div>{% endif %}
                     <div><strong>Competition:</strong> {{ req.format_rinks }}</div>
                     <div><strong>Proposed Time:</strong> {{ req.proposed_time or 'TBC' }}</div>
-                    <div><strong>Preferred Venue:</strong> {{ req.preferred_venue }}</div>
+                    <div><strong>Venue:</strong> {{ req.preferred_venue }}</div>
                     {% if req.preferred_venue == 'Away' and req.display_address %}
                     <div style="grid-column: 1 / -1;">
                         <strong>Away Address:</strong> {{ req.display_address }}
@@ -7502,9 +7554,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 <button type="button" class="upload-toggle-btn" onclick="toggleUploadBox()">
                     + Add / Upload Fixtures
                 </button>
-                <button type="button" class="upload-toggle-btn" style="background:#334155;" onclick="openModal('seasonRolloverModal')">
-                    🗓️ End {{ active_season_year }} Season
-                </button>
             </div>
             {% endif %}
         </div>
@@ -7696,8 +7745,15 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 </div>
                 <div class="form-grid-2">
                     <div>
-                        <label for="fixSingleOpp" id="fixSingleOppLabel">Opposing Team *</label>
-                        <input type="text" id="fixSingleOpp" name="opponent" list="knownClubsList" placeholder="e.g. Broadway" required maxlength="120" oninput="autoFillFixSingleAddress(this.value)" onchange="autoFillFixSingleAddress(this.value)">
+                        <label for="fixSingleOppSelect" id="fixSingleOppLabel">Opposing Club Name *</label>
+                        <select id="fixSingleOppSelect" name="opponent" required onchange="handleFixSingleClubSelect()">
+                            <option value="" disabled selected>-- Select Opposing Club --</option>
+                            {% for t in known_clubs %}
+                            <option value="{{ t }}">{{ t }}</option>
+                            {% endfor %}
+                            <option value="__other__">Other (Enter club name)...</option>
+                        </select>
+                        <input type="text" id="fixSingleOppCustom" name="opponent_custom" placeholder="Enter opposing club name" maxlength="120" style="display:none; margin-top:-4px;" oninput="autoFillFixSingleAddress(this.value)" onchange="autoFillFixSingleAddress(this.value)">
                     </div>
                     <div>
                         <label for="fixSingleVenue">Venue</label>
@@ -7718,8 +7774,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                     </div>
                 </div>
 
-                <label for="fixSingleNotes">Notes (Optional)</label>
-                <input type="text" id="fixSingleNotes" name="notes" placeholder="e.g. Dress code, teas, rink details..." maxlength="500">
+                <label for="fixSingleNotes">Notes</label>
+                <input type="text" id="fixSingleNotes" name="notes" value="{{ default_fixture_notes }}" maxlength="500">
 
                 <div style="display: flex; gap: 10px; align-items: center;">
                     <button type="submit" class="btn-submit" style="padding: 10px 16px; font-size: 0.9rem;">💾 Add to Fixtures</button>
@@ -7950,13 +8006,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 </div>
             </form>
             {% endif %}
-        </div>
-        {% else %}
-        <div class="detail-away-box" style="background:#f0fdf4; border-color:#bbf7d0; border-left-color:var(--primary);">
-            <div>
-                <div class="detail-info-label" style="color:var(--primary);">Venue</div>
-                <div class="detail-away-address" style="color:#14532d;">🏠 At Home</div>
-            </div>
         </div>
         {% endif %}
 
@@ -8934,6 +8983,48 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         {% endif %}
     {% endif %}
 
+    <!-- ========================================== -->
+    <!-- VIEW 5: DANGER AREA (SECRETARY ONLY)       -->
+    <!-- ========================================== -->
+    {% if active_view == 'danger' and is_secretary %}
+    <a href="/?view=fixtures" class="detail-back-link">&larr; Back to Fixtures</a>
+
+    <div class="danger-area-card">
+        <div class="card-header" style="border-bottom-color:#fee2e2;">
+            <div>
+                <h2 class="card-title" style="color:#991b1b;">⚠️ Danger Area</h2>
+                <p style="margin:4px 0 0; font-size:0.86rem; color:var(--muted);">
+                    Infrequent, high-impact end-of-season actions kept separate from day-to-day fixture management.
+                </p>
+            </div>
+            <span class="badge" style="background:#fee2e2; color:#991b1b; border:1px solid #fecaca;">Secretary Only</span>
+        </div>
+
+        <div class="danger-area-banner">
+            <strong>Caution:</strong> Actions on this page affect the entire club season. Please double-check before proceeding.
+        </div>
+
+        <div style="border:1px solid #e2e8f0; border-radius:10px; padding:16px 18px; background:#f8fafc; display:flex; align-items:flex-start; justify-content:space-between; gap:16px; flex-wrap:wrap;">
+            <div style="flex:1; min-width:240px;">
+                <h3 style="margin:0 0 6px; font-size:1.05rem; color:var(--text);">
+                    📦 End {{ active_season_year }} Season &amp; Open {{ next_season_year }} Calendar
+                </h3>
+                <p style="margin:0 0 8px; font-size:0.87rem; color:#475569; line-height:1.5;">
+                    Archives the current <strong>{{ active_season_year }}</strong> fixture list ({{ fixture_counts.total }} fixture{{ '' if fixture_counts.total == 1 else 's' }}) and active results ({{ active_matches_count }} result{{ '' if active_matches_count == 1 else 's' }}) and opens a fresh, blank <strong>{{ next_season_year }}</strong> calendar.
+                </p>
+                <p style="margin:0; font-size:0.83rem; color:#166534; font-weight:600;">
+                    ✓ All historic fixtures and match results are kept permanently and remain visible in Previous Results.
+                </p>
+            </div>
+            <div style="display:flex; align-items:center;">
+                <button type="button" class="btn-action btn-danger" style="padding:11px 18px; font-size:0.9rem;" onclick="openModal('seasonRolloverModal')">
+                    🗓️ End {{ active_season_year }} Season
+                </button>
+            </div>
+        </div>
+    </div>
+    {% endif %}
+
 </div>
 {% endif %}
 
@@ -8965,6 +9056,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 <button type="button" onclick="openModal('visitorPolicyModal')">Visitor Policy</button>
                 {% if not is_secretary %}
                 <button type="button" onclick="openModal('secretaryAuthModal')">Secretary Login</button>
+                {% else %}
+                <a href="/?view=danger" class="footer-danger-link">⚠️ Danger Area</a>
                 {% endif %}
             </nav>
         </div>
@@ -9218,8 +9311,15 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <input type="hidden" name="slot_date" id="reqSlotDate">
 
-                <label for="reqClub" id="reqClubLabel">Opposing Club Name *</label>
-                <input type="text" id="reqClub" name="visiting_club" list="knownClubsList" placeholder="e.g. Chipping Campden" required maxlength="120" oninput="autoPopulateSecretary(this.value)" onchange="autoPopulateSecretary(this.value)">
+                <label for="reqClubSelect" id="reqClubLabel">Opposing Club Name *</label>
+                <select id="reqClubSelect" name="visiting_club" required onchange="handleReqClubSelect()">
+                    <option value="" disabled selected>-- Select Opposing Club --</option>
+                    {% for t in known_clubs %}
+                    <option value="{{ t }}">{{ t }}</option>
+                    {% endfor %}
+                    <option value="__other__">Other (Enter club name)...</option>
+                </select>
+                <input type="text" id="reqClubCustom" name="visiting_club_custom" placeholder="Enter opposing club name" maxlength="120" style="display:none; margin-top:-4px;" oninput="autoPopulateSecretary(this.value)" onchange="autoPopulateSecretary(this.value)">
                 <div id="reqAutoFillHint" class="autofill-hint"></div>
                 <div id="reqSavedAddressBox" style="display:none; background:#eff6ff; border:1px solid #bfdbfe; border-left:4px solid #1d4ed8; border-radius:8px; padding:8px 10px; margin:-4px 0 12px; font-size:0.83rem; color:#1e3a8a;"></div>
                 <datalist id="knownClubsList">
@@ -9230,7 +9330,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
                 <div class="form-row-2">
                     <div>
-                        <label for="reqVenue">Preferred Venue *</label>
+                        <label for="reqVenue">Venue *</label>
                         <select id="reqVenue" name="preferred_venue" required onchange="toggleAwayAddressField('reqVenue', 'reqAddressWrap')">
                             <option value="Home">At Northwick (Home for Northwick)</option>
                             <option value="Away">At Opposing Club (Away for Northwick)</option>
@@ -9273,8 +9373,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 <label for="reqTime">Proposed Start Time</label>
                 <input type="time" id="reqTime" name="proposed_time" value="18:30">
 
-                <label for="reqNotes">Notes (Teas/refreshments, dress code, alternative date)</label>
-                <textarea id="reqNotes" name="notes" rows="3" placeholder="e.g. Greys/Whites, afternoon tea after match, or alternative date..." maxlength="800"></textarea>
+                <label for="reqNotes">Notes</label>
+                <textarea id="reqNotes" name="notes" rows="3" maxlength="800">{{ default_fixture_notes }}</textarea>
 
                 <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
                     <button type="submit" class="btn-submit" style="flex:1;">📨 Submit Fixture Request</button>
@@ -9486,8 +9586,15 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 <div id="editConfirmedFields">
                     <div class="form-row-2">
                         <div>
-                            <label for="editOpponent" id="editOpponentLabel">Opponent Club</label>
-                            <input type="text" id="editOpponent" name="opponent" list="knownClubsList" placeholder="Opponent name" maxlength="120" oninput="updateEditSecretaryHint(this.value)" onchange="updateEditSecretaryHint(this.value)">
+                            <label for="editOpponentSelect" id="editOpponentLabel">Opposing Club Name</label>
+                            <select id="editOpponentSelect" name="opponent" onchange="handleEditOpponentSelect()">
+                                <option value="">-- Select Opposing Club --</option>
+                                {% for t in known_clubs %}
+                                <option value="{{ t }}">{{ t }}</option>
+                                {% endfor %}
+                                <option value="__other__">Other (Enter club name)...</option>
+                            </select>
+                            <input type="text" id="editOpponentCustom" name="opponent_custom" placeholder="Enter club name" maxlength="120" style="display:none; margin-top:-4px;" oninput="updateEditSecretaryHint(this.value)" onchange="updateEditSecretaryHint(this.value)">
                         </div>
                         <div id="editVenueWrap">
                             <label for="editVenue">Venue (Home / Away)</label>
@@ -9699,6 +9806,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     const SEASON_START_ISO = {{ season_start_iso|tojson }};
     const SEASON_END_ISO = {{ season_end_iso|tojson }};
     const SEASON_RANGE_LONG = {{ season_range_long|tojson }};
+    const DEFAULT_FIXTURE_NOTES = {{ default_fixture_notes|tojson }};
 
     document.addEventListener('DOMContentLoaded', function() {
         const dateInput = document.getElementById('match_date');
@@ -9841,26 +9949,77 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         }
     }
 
+    function getReqClubValue() {
+        const compSel = document.getElementById('reqFormat');
+        const clubSel = document.getElementById('reqClubSelect');
+        const customInp = document.getElementById('reqClubCustom');
+        if (compSel && compSel.value === 'Club Event') {
+            return customInp ? customInp.value.trim() : '';
+        }
+        if (clubSel && clubSel.value === '__other__') {
+            return customInp ? customInp.value.trim() : '';
+        }
+        return clubSel ? clubSel.value.trim() : '';
+    }
+
+    function handleReqClubSelect() {
+        const clubSel = document.getElementById('reqClubSelect');
+        const customInp = document.getElementById('reqClubCustom');
+        if (!clubSel) return;
+        if (clubSel.value === '__other__') {
+            if (customInp) {
+                customInp.style.display = 'block';
+                customInp.required = true;
+                customInp.placeholder = 'Enter opposing club name';
+                customInp.focus();
+            }
+            autoPopulateSecretary(customInp ? customInp.value : '');
+        } else {
+            if (customInp) {
+                customInp.style.display = 'none';
+                customInp.required = false;
+                customInp.value = '';
+            }
+            autoPopulateSecretary(clubSel.value);
+        }
+    }
+
     function toggleReqClubEventMode() {
         const compSel = document.getElementById('reqFormat');
         const lbl = document.getElementById('reqClubLabel');
-        const clubInp = document.getElementById('reqClub');
+        const clubSel = document.getElementById('reqClubSelect');
+        const customInp = document.getElementById('reqClubCustom');
         const hintEl = document.getElementById('reqAutoFillHint');
         const secPanel = document.getElementById('reqSecDetailsPanel');
-        if (!compSel || !lbl || !clubInp) return;
+        if (!compSel || !lbl || !clubSel || !customInp) return;
         if (compSel.value === 'Club Event') {
             lbl.textContent = 'Club Event Name *';
-            clubInp.placeholder = "e.g. President's Day, Club Triples";
-            clubInp.removeAttribute('list');
+            lbl.setAttribute('for', 'reqClubCustom');
+            clubSel.style.display = 'none';
+            clubSel.disabled = true;
+            clubSel.required = false;
+            customInp.style.display = 'block';
+            customInp.required = true;
+            customInp.placeholder = "e.g. President's Day, Club Triples";
             if (secPanel) secPanel.style.display = 'none';
             renderReqSavedAddressBox('', '');
             if (hintEl) { hintEl.textContent = ''; hintEl.classList.remove('visible'); }
         } else {
             lbl.textContent = 'Opposing Club Name *';
-            clubInp.placeholder = 'e.g. Chipping Campden';
-            clubInp.setAttribute('list', 'knownClubsList');
+            lbl.setAttribute('for', 'reqClubSelect');
+            clubSel.style.display = 'block';
+            clubSel.disabled = false;
+            clubSel.required = true;
+            if (clubSel.value === '__other__') {
+                customInp.style.display = 'block';
+                customInp.required = true;
+                customInp.placeholder = 'Enter opposing club name';
+            } else {
+                customInp.style.display = 'none';
+                customInp.required = false;
+            }
             if (secPanel) secPanel.style.display = 'block';
-            autoPopulateSecretary(clubInp.value);
+            autoPopulateSecretary(getReqClubValue());
         }
     }
 
@@ -10036,7 +10195,19 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             }
         }
 
-        const clubInput = document.getElementById('reqClub');
+        const notesEl = document.getElementById('reqNotes');
+        if (notesEl) {
+            notesEl.value = DEFAULT_FIXTURE_NOTES;
+        }
+
+        const clubSel = document.getElementById('reqClubSelect');
+        const customInp = document.getElementById('reqClubCustom');
+        if (clubSel) clubSel.value = '';
+        if (customInp) {
+            customInp.value = '';
+            customInp.style.display = 'none';
+            customInp.required = false;
+        }
         [
             ['reqContactName', 'reqContactNameLock'],
             ['reqContactEmail', 'reqContactEmailLock'],
@@ -10045,20 +10216,17 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         ].forEach(function(pair) {
             const el = document.getElementById(pair[0]);
             if (el) {
-                el.dataset.autofilled = el.value.trim() ? '0' : '1';
+                el.value = '';
+                el.dataset.autofilled = '1';
                 el.readOnly = false;
                 el.classList.remove('input-locked');
             }
             const tag = document.getElementById(pair[1]);
             if (tag) tag.style.display = 'none';
         });
-        if (clubInput && clubInput.value.trim()) {
-            autoPopulateSecretary(clubInput.value);
-        } else {
-            renderReqSavedAddressBox('', '');
-            const hintEl = document.getElementById('reqAutoFillHint');
-            if (hintEl) { hintEl.textContent = ''; hintEl.classList.remove('visible'); }
-        }
+        renderReqSavedAddressBox('', '');
+        const hintEl = document.getElementById('reqAutoFillHint');
+        if (hintEl) { hintEl.textContent = ''; hintEl.classList.remove('visible'); }
         openModal('requestModal');
     }
 
@@ -10103,6 +10271,60 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         if (bar) bar.style.display = show ? 'flex' : 'none';
     }
 
+    function setEditOpponentValue(val, isClubEventType) {
+        const sel = document.getElementById('editOpponentSelect');
+        const custom = document.getElementById('editOpponentCustom');
+        const cleanVal = (val || '').trim();
+        if (!sel || !custom) return;
+        if (isClubEventType) {
+            sel.value = '';
+            custom.value = cleanVal;
+            return;
+        }
+        if (!cleanVal) {
+            sel.value = '';
+            custom.value = '';
+            custom.style.display = 'none';
+            return;
+        }
+        let matchedVal = '';
+        for (let i = 0; i < sel.options.length; i++) {
+            const optVal = sel.options[i].value;
+            if (optVal && optVal !== '__other__' && optVal.toLowerCase() === cleanVal.toLowerCase()) {
+                matchedVal = optVal;
+                break;
+            }
+        }
+        if (matchedVal) {
+            sel.value = matchedVal;
+            custom.value = '';
+            custom.style.display = 'none';
+        } else {
+            sel.value = '__other__';
+            custom.value = cleanVal;
+            custom.style.display = 'block';
+        }
+    }
+
+    function handleEditOpponentSelect() {
+        const sel = document.getElementById('editOpponentSelect');
+        const custom = document.getElementById('editOpponentCustom');
+        if (!sel) return;
+        if (sel.value === '__other__') {
+            if (custom) {
+                custom.style.display = 'block';
+                custom.focus();
+            }
+            updateEditSecretaryHint(custom ? custom.value : '');
+        } else {
+            if (custom) {
+                custom.style.display = 'none';
+                custom.value = '';
+            }
+            updateEditSecretaryHint(sel.value);
+        }
+    }
+
     function openEditSlotModal(btn) {
         const d = btn.dataset;
         const modal = document.getElementById('editSlotModal');
@@ -10118,7 +10340,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         }
         document.getElementById('editState').value = isClubEventState ? 'Confirmed' : (d.state || 'Available');
         document.getElementById('editVenuePref').value = d.venuePref || 'Either';
-        document.getElementById('editOpponent').value = isClubEventState ? (d.eventTitle || d.opponent || '') : (d.opponent || '');
         document.getElementById('editVenue').value = (d.venue === 'Away') ? 'Away' : 'Home';
         const editAddrEl = document.getElementById('editAddress');
         if (editAddrEl) {
@@ -10127,6 +10348,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         }
         const normType = (isClubEventState || d.matchType === 'Club' || d.matchType === 'Club Event') ? 'Club Event' : ((d.matchType === 'NCL') ? 'NCL' : 'Friendly');
         document.getElementById('editMatchType').value = normType;
+        const initOpp = isClubEventState ? (d.eventTitle || d.opponent || '') : (d.opponent || '');
+        setEditOpponentValue(initOpp, normType === 'Club Event');
         document.getElementById('editTime').value = d.time || '';
         document.getElementById('editEventTitle').value = isClubEventState ? '' : (d.eventTitle || '');
         document.getElementById('editPublicNotes').value = d.publicNotes || '';
@@ -10150,10 +10373,25 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         document.getElementById('editVenuePrefWrap').style.display = (st === 'Available') ? 'block' : 'none';
 
         const oppLbl = document.getElementById('editOpponentLabel');
-        const oppInp = document.getElementById('editOpponent');
+        const oppSel = document.getElementById('editOpponentSelect');
+        const oppCustom = document.getElementById('editOpponentCustom');
         const venueWrap = document.getElementById('editVenueWrap');
-        if (oppLbl) oppLbl.textContent = isClubEventType ? 'Club Event Title' : 'Opponent Club';
-        if (oppInp) oppInp.placeholder = isClubEventType ? 'e.g. Club Triples, Finals Day' : 'Opponent name';
+        if (oppLbl) oppLbl.textContent = isClubEventType ? 'Club Event Title' : 'Opposing Club Name';
+        if (oppSel && oppCustom) {
+            if (isClubEventType) {
+                if (oppLbl) oppLbl.setAttribute('for', 'editOpponentCustom');
+                oppSel.style.display = 'none';
+                oppSel.disabled = true;
+                oppCustom.style.display = 'block';
+                oppCustom.placeholder = 'e.g. Club Triples, Finals Day';
+            } else {
+                if (oppLbl) oppLbl.setAttribute('for', 'editOpponentSelect');
+                oppSel.style.display = 'block';
+                oppSel.disabled = false;
+                oppCustom.placeholder = 'Enter club name';
+                oppCustom.style.display = (oppSel.value === '__other__') ? 'block' : 'none';
+            }
+        }
         if (venueWrap) venueWrap.style.display = isClubEventType ? 'none' : 'block';
         if (isClubEventType) {
             const addrWrap = document.getElementById('editAddressWrap');
@@ -10359,20 +10597,66 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         }
     }
 
+    function handleFixSingleClubSelect() {
+        const clubSel = document.getElementById('fixSingleOppSelect');
+        const customInp = document.getElementById('fixSingleOppCustom');
+        if (!clubSel) return;
+        if (clubSel.value === '__other__') {
+            if (customInp) {
+                customInp.style.display = 'block';
+                customInp.required = true;
+                customInp.placeholder = 'Enter opposing club name';
+                customInp.focus();
+            }
+            autoFillFixSingleAddress(customInp ? customInp.value : '');
+        } else {
+            if (customInp) {
+                customInp.style.display = 'none';
+                customInp.required = false;
+                customInp.value = '';
+            }
+            autoFillFixSingleAddress(clubSel.value);
+        }
+    }
+
     function toggleFixtureSingleType() {
         const sel = document.getElementById('fixSingleType');
         const lbl = document.getElementById('fixSingleOppLabel');
-        const inp = document.getElementById('fixSingleOpp');
-        if (!sel || !lbl || !inp) return;
+        const clubSel = document.getElementById('fixSingleOppSelect');
+        const customInp = document.getElementById('fixSingleOppCustom');
+        const notesInp = document.getElementById('fixSingleNotes');
+        if (!sel || !lbl || !clubSel || !customInp) return;
         if (sel.value === 'Club Event') {
             lbl.textContent = 'Club Event Name *';
-            inp.placeholder = "e.g. President's Day, Club Finals";
-            inp.removeAttribute('list');
+            lbl.setAttribute('for', 'fixSingleOppCustom');
+            clubSel.style.display = 'none';
+            clubSel.disabled = true;
+            clubSel.required = false;
+            customInp.style.display = 'block';
+            customInp.required = true;
+            customInp.placeholder = "e.g. President's Day, Club Finals";
+            if (notesInp && notesInp.value === DEFAULT_FIXTURE_NOTES) {
+                notesInp.value = '';
+            }
         } else {
-            lbl.textContent = 'Opposing Team *';
-            inp.placeholder = 'e.g. Broadway';
-            inp.setAttribute('list', 'knownClubsList');
-            autoFillFixSingleAddress(inp.value);
+            lbl.textContent = 'Opposing Club Name *';
+            lbl.setAttribute('for', 'fixSingleOppSelect');
+            clubSel.style.display = 'block';
+            clubSel.disabled = false;
+            clubSel.required = true;
+            if (clubSel.value === '__other__') {
+                customInp.style.display = 'block';
+                customInp.required = true;
+                customInp.placeholder = 'Enter opposing club name';
+            } else {
+                customInp.style.display = 'none';
+                customInp.required = false;
+            }
+            if (notesInp && !notesInp.value.trim()) {
+                notesInp.value = DEFAULT_FIXTURE_NOTES;
+            }
+            const curClub = (clubSel.value === '__other__') ? customInp.value : clubSel.value;
+            autoFillFixSingleAddress(curClub);
         }
     }
 
