@@ -9,11 +9,13 @@ Website: https://northwickbowlingclub.uk/
 import calendar as py_calendar
 import hashlib
 import hmac
+import math
 import os
 import re
 import secrets
 import sqlite3
 import sys
+import threading
 import time
 from datetime import date, datetime, timedelta
 from urllib.parse import quote_plus, urlparse
@@ -262,6 +264,95 @@ def get_client_ip() -> str:
     if xff:
         return xff.split(',')[0].strip()[:64]
     return (request.remote_addr or 'unknown')[:64]
+
+
+# Fibonacci backoff (in seconds) for incorrect PIN / passcode entries
+_PIN_BACKOFF_LOCK = threading.Lock()
+_PIN_BACKOFF_STATE: dict[str, dict] = {}
+_PIN_BACKOFF_TTL_SECS = 86400  # Reset stale failure counts after 24 hours
+_PIN_BACKOFF_MAX_STEP = 18     # F(18) = 2584 seconds (~43 min cap)
+
+
+def fibonacci_delay_seconds(attempt_number: int) -> int:
+    """Returns the Nth Fibonacci number (1, 1, 2, 3, 5, 8, 13, 21, 34, ...) in seconds."""
+    n = max(1, min(int(attempt_number), _PIN_BACKOFF_MAX_STEP))
+    a, b = 1, 1
+    for _ in range(n - 1):
+        a, b = b, a + b
+    return a
+
+
+def _prune_stale_pin_backoff(now: float) -> None:
+    stale_keys = [
+        k for k, v in _PIN_BACKOFF_STATE.items()
+        if (now - v.get('last_fail_at', 0)) > _PIN_BACKOFF_TTL_SECS and v.get('unlock_at', 0) <= now
+    ]
+    for k in stale_keys:
+        _PIN_BACKOFF_STATE.pop(k, None)
+
+
+def get_pin_lockout_remaining(ip: str) -> int:
+    """Returns remaining lockout seconds for this IP, or 0 if allowed to attempt entry."""
+    now = time.time()
+    with _PIN_BACKOFF_LOCK:
+        _prune_stale_pin_backoff(now)
+        entry = _PIN_BACKOFF_STATE.get(ip)
+        if not entry:
+            return 0
+        rem = entry.get('unlock_at', 0) - now
+        if rem > 0:
+            return max(1, int(math.ceil(rem)))
+        return 0
+
+
+def record_pin_failure(ip: str) -> tuple[int, int]:
+    """Records a wrong PIN attempt and schedules a Fibonacci delay in seconds. Returns (failures, delay_secs)."""
+    now = time.time()
+    with _PIN_BACKOFF_LOCK:
+        _prune_stale_pin_backoff(now)
+        entry = _PIN_BACKOFF_STATE.get(ip)
+        if not entry or (now - entry.get('last_fail_at', 0)) > _PIN_BACKOFF_TTL_SECS:
+            failures = 1
+        else:
+            failures = int(entry.get('failures', 0)) + 1
+        delay_secs = fibonacci_delay_seconds(failures)
+        _PIN_BACKOFF_STATE[ip] = {
+            'failures': failures,
+            'unlock_at': now + delay_secs,
+            'last_fail_at': now,
+        }
+        return failures, delay_secs
+
+
+def clear_pin_failures(ip: str) -> None:
+    """Clears PIN failure backoff for an IP after a successful verification."""
+    with _PIN_BACKOFF_LOCK:
+        _PIN_BACKOFF_STATE.pop(ip, None)
+
+
+def authorize_club_or_secretary_pin(conn, candidate: str) -> tuple[bool, str]:
+    """
+    Verifies active Secretary session (with CSRF) OR Club/Secretary PIN with Fibonacci delay on wrong entries.
+    Returns (is_authorized, error_message).
+    """
+    if is_secretary():
+        if verify_csrf_and_origin():
+            return True, ''
+        return False, 'Session verification failed. Please refresh and try again.'
+
+    ip = get_client_ip()
+    remaining = get_pin_lockout_remaining(ip)
+    if remaining > 0:
+        unit = 'second' if remaining == 1 else 'seconds'
+        return False, f'Too many incorrect PIN entries. Please wait {remaining} {unit} before trying again.'
+
+    if verify_club_or_secretary_pin(conn, candidate):
+        clear_pin_failures(ip)
+        return True, ''
+
+    failures, delay = record_pin_failure(ip)
+    unit = 'second' if delay == 1 else 'seconds'
+    return False, f'Incorrect Club PIN (or sign into Secretary Mode). Please wait {delay} {unit} before trying again (attempt #{failures}).'
 
 
 def _is_invite_rate_limited(ip: str) -> bool:
@@ -2122,6 +2213,8 @@ def index():
         calendar_invite_source=calendar_invite_source,
         sec_auth=sec_auth,
         has_club_pin_or_sec=has_club_pin_or_sec,
+        pin_lockout_remaining=0 if sec_mode else get_pin_lockout_remaining(get_client_ip()),
+        open_sec_login=(not sec_mode and request.args.get('sec_login') == '1'),
         csrf_token=get_csrf_token(),
     )
 
@@ -2201,6 +2294,8 @@ def fixture_detail_view(fixture_id):
         calendar_invite_source=calendar_invite_source,
         sec_auth=sec_auth,
         has_club_pin_or_sec=has_club_pin_or_sec,
+        pin_lockout_remaining=0 if sec_mode else get_pin_lockout_remaining(get_client_ip()),
+        open_sec_login=(not sec_mode and request.args.get('sec_login') == '1'),
         csrf_token=get_csrf_token(),
     )
 
@@ -2438,9 +2533,10 @@ def import_historical_results():
 
     conn = get_db()
     pin = request.form.get('pin', '').strip()
-    if not verify_club_or_secretary_pin(conn, pin):
+    ok_pin, pin_err = authorize_club_or_secretary_pin(conn, pin)
+    if not ok_pin:
         conn.close()
-        flash('Incorrect Club PIN (or sign into Secretary Mode). Cannot load old results.', 'error')
+        flash(pin_err, 'error')
         return redirect(next_url)
 
     mode = request.form.get('import_mode', 'bulk').strip()
@@ -2539,9 +2635,10 @@ def delete_historical_result(hist_id):
 
     conn = get_db()
     pin = request.form.get('pin', '').strip()
-    if not verify_club_or_secretary_pin(conn, pin):
+    ok_pin, pin_err = authorize_club_or_secretary_pin(conn, pin)
+    if not ok_pin:
         conn.close()
-        flash('Incorrect Club PIN (or sign into Secretary Mode). Cannot delete old result.', 'error')
+        flash(pin_err, 'error')
         return redirect(next_url)
 
     conn.execute('DELETE FROM historical_results WHERE id = ?', (hist_id,))
@@ -2560,9 +2657,10 @@ def clear_historical_results():
 
     conn = get_db()
     pin = request.form.get('pin', '').strip()
-    if not verify_club_or_secretary_pin(conn, pin):
+    ok_pin, pin_err = authorize_club_or_secretary_pin(conn, pin)
+    if not ok_pin:
         conn.close()
-        flash('Incorrect Club PIN (or sign into Secretary Mode). Cannot clear old results.', 'error')
+        flash(pin_err, 'error')
         return redirect(next_url)
 
     conn.execute('DELETE FROM historical_results')
@@ -2708,17 +2806,31 @@ def secretary_login():
     if next_view not in ('home', 'calendar', 'fixtures', 'results', 'record', 'secretaries'):
         next_view = 'home'
 
+    ip = get_client_ip()
+    remaining = get_pin_lockout_remaining(ip)
     conn = get_db()
-    ok = verify_secretary_credential(conn, passcode)
     can_cal = can_access_calendar(conn)
+
+    if remaining > 0:
+        conn.close()
+        unit = 'second' if remaining == 1 else 'seconds'
+        flash(f'Too many incorrect attempts. Please wait {remaining} {unit} before trying again.', 'error')
+        if next_view == 'calendar' and not can_cal:
+            return redirect(url_for('index', sec_login='1'))
+        return redirect(url_for('index', view=next_view, sec_login='1'))
+
+    ok = verify_secretary_credential(conn, passcode)
     conn.close()
 
     if not ok:
-        flash('Incorrect Fixtures Secretary passcode/PIN.', 'error')
+        failures, delay = record_pin_failure(ip)
+        unit = 'second' if delay == 1 else 'seconds'
+        flash(f'Incorrect Fixtures Secretary passcode/PIN. Please wait {delay} {unit} before trying again (attempt #{failures}).', 'error')
         if next_view == 'calendar' and not can_cal:
-            return redirect(url_for('index'))
-        return redirect(url_for('index', view=next_view))
+            return redirect(url_for('index', sec_login='1'))
+        return redirect(url_for('index', view=next_view, sec_login='1'))
 
+    clear_pin_failures(ip)
     session.permanent = True
     session['is_secretary'] = True
     flash('Fixtures Secretary Mode unlocked.', 'success')
@@ -2988,7 +3100,7 @@ def submit_fixture_request():
         f'The slot is now marked Pending Request while Northwick\'s Fixtures Secretary reviews it.',
         'success'
     )
-    return redirect(url_for('index', view='calendar', month=str(parsed_date.month)))
+    return redirect(url_for('index', view='calendar'))
 
 
 @app.route('/calendar/slot/update', methods=['POST'])
@@ -3088,13 +3200,13 @@ def update_calendar_slot():
         conn.commit()
         conn.close()
         flash(f'Fixture on {format_pretty_date(slot_date)} cancelled and slot reopened as Available.', 'success')
-        return redirect(url_for('index', view='calendar', month=str(parsed_date.month)))
+        return redirect(url_for('index', view='calendar'))
 
     if state == 'Confirmed':
         if not opponent:
             conn.close()
             flash('Please enter an Opponent name when setting a slot to Confirmed.', 'error')
-            return redirect(url_for('index', view='calendar', month=str(parsed_date.month)))
+            return redirect(url_for('index', view='calendar'))
         eff_venue = venue if venue in ('Home', 'Away') else 'Home'
         eff_addr = venue_address if eff_venue == 'Away' else ''
         if eff_venue == 'Away' and not eff_addr:
@@ -3208,7 +3320,7 @@ def update_calendar_slot():
     conn.commit()
     conn.close()
     flash(f'Updated {format_pretty_date(slot_date)} ({state}).', 'success')
-    return redirect(url_for('index', view='calendar', month=str(parsed_date.month)))
+    return redirect(url_for('index', view='calendar'))
 
 
 @app.route('/calendar/add_date', methods=['POST'])
@@ -3226,9 +3338,10 @@ def add_calendar_date():
 
     conn = get_db()
     pin = request.form.get('pin', '').strip()
-    if not verify_club_or_secretary_pin(conn, pin):
+    ok_pin, pin_err = authorize_club_or_secretary_pin(conn, pin)
+    if not ok_pin:
         conn.close()
-        flash('Incorrect Club PIN (or sign into Secretary Mode). Cannot add date to calendar.', 'error')
+        flash(pin_err, 'error')
         return redirect(url_for('index', view='calendar'))
 
     slot_date = request.form.get('slot_date', '').strip()
@@ -3587,7 +3700,7 @@ def save_club_secretary():
             if cursor.rowcount == 0:
                 upsert_club_secretary(conn, club_name, contact_name, contact_email, contact_phone, notes, address=address, overwrite_blank=True)
         else:
-            upsert_club_secretary(conn, club_name, contact_name, contact_email, contact_phone, notes, address=address, overwrite_blank=True)
+            upsert_club_secretary(conn, club_name, contact_name, contact_email, contact_phone, notes, address=address, overwrite_blank=False)
         conn.commit()
     except sqlite3.IntegrityError:
         conn.rollback()
@@ -3668,9 +3781,10 @@ def lookup_club_secretary():
 def add_match():
     conn = get_db()
     pin = request.form.get('pin', '').strip()
-    if not verify_club_or_secretary_pin(conn, pin):
+    ok_pin, pin_err = authorize_club_or_secretary_pin(conn, pin)
+    if not ok_pin:
         conn.close()
-        flash('Incorrect Club PIN (or sign into Secretary Mode). Score entry rejected.', 'error')
+        flash(pin_err, 'error')
         return redirect(url_for('index', view='record'))
 
     match_date = request.form.get('match_date')
@@ -3959,9 +4073,10 @@ def clear_fixtures():
 def delete_match(match_id):
     conn = get_db()
     pin = request.form.get('pin', '').strip()
-    if not verify_club_or_secretary_pin(conn, pin):
+    ok_pin, pin_err = authorize_club_or_secretary_pin(conn, pin)
+    if not ok_pin:
         conn.close()
-        flash('Incorrect Club PIN (or sign into Secretary Mode). Cannot delete match.', 'error')
+        flash(pin_err, 'error')
         return redirect(url_for('index', view='results'))
 
     cursor = conn.cursor()
@@ -7122,7 +7237,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                         </thead>
                         <tbody>
                             {% for s in club_secretaries %}
-                            <tr class="team-details-row" data-search="{{ (s.club_name ~ ' ' ~ s.contact_name ~ ' ' ~ s.contact_email ~ ' ' ~ s.contact_phone ~ ' ' ~ s.address ~ ' ' ~ s.notes)|lower }}">
+                            <tr class="team-details-row" style="cursor:pointer;" onclick="editTeamDetailsFromRow(event, this)" data-search="{{ (s.club_name ~ ' ' ~ s.contact_name ~ ' ' ~ s.contact_email ~ ' ' ~ s.contact_phone ~ ' ' ~ s.address ~ ' ' ~ s.notes)|lower }}">
                                 <td><strong>{{ s.club_name }}</strong></td>
                                 <td style="font-size:0.8rem; max-width:210px;">
                                     {% if s.address %}
@@ -7143,7 +7258,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                                 </td>
                                 <td style="font-size:0.8rem; color:var(--muted); max-width:190px;">{{ s.notes or '—' }}</td>
                                 <td style="text-align:right; white-space:nowrap;">
-                                    <button type="button" class="btn-action btn-view-scorecard"
+                                    <button type="button" class="btn-action btn-view-scorecard js-edit-sec-btn"
                                         data-id="{{ s.id }}"
                                         data-club="{{ s.club_name }}"
                                         data-name="{{ s.contact_name }}"
@@ -7151,6 +7266,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                                         data-phone="{{ s.contact_phone }}"
                                         data-address="{{ s.address }}"
                                         data-notes="{{ s.notes }}"
+                                        data-next="/?view=fixtures&team_details=1"
                                         onclick="editTeamDetails(this)">
                                         ✏️ Edit
                                     </button>
@@ -8243,7 +8359,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             <div class="pin-wrapper">
                 <label for="pin">Club Security PIN / Secretary Passcode</label>
                 {% if has_club_pin_or_sec %}
-                    <input type="password" id="pin" name="pin" placeholder="Enter Club PIN or Secretary Passcode" required style="margin-bottom: 0;">
+                    <div id="recordPinLockoutBanner" class="js-pin-lockout-banner" style="{% if pin_lockout_remaining <= 0 %}display:none;{% endif %} background:#fef2f2; border:1px solid #fecaca; color:#991b1b; border-radius:6px; padding:8px 10px; font-size:0.82rem; margin-bottom:8px;">
+                        Too many incorrect PIN entries. Please wait <strong class="js-pin-countdown tabular-nums">{{ pin_lockout_remaining }}</strong>s before trying again.
+                    </div>
+                    <input type="password" id="pin" name="pin" class="js-pin-input" placeholder="Enter Club PIN or Secretary Passcode" required {% if pin_lockout_remaining > 0 %}disabled{% endif %} style="margin-bottom: 0;">
                 {% else %}
                     <p style="font-size:0.82rem; color:#854d0e; margin:4px 0 8px;">No Club PIN or Secretary Passcode configured yet. Set up your Secretary Passcode first:</p>
                     <button type="button" class="btn-action btn-amber" onclick="openModal('secretaryAuthModal')">🔐 Set Up Secretary Passcode</button>
@@ -8251,7 +8370,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             </div>
             {% endif %}
 
-            <button type="submit" class="btn-submit">💾 Save Match Score</button>
+            <button type="submit" id="recordScoreSubmitBtn" class="btn-submit {% if not is_secretary %}js-pin-submit{% endif %}" {% if not is_secretary and pin_lockout_remaining > 0 %}disabled{% endif %}>💾 Save Match Score</button>
         </form>
     </div>
     {% endif %}
@@ -8275,9 +8394,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <div class="card" id="secFormCard" style="border-top: 4px solid var(--primary);">
             <div class="card-header">
                 <div>
-                    <h2 class="card-title" id="secFormTitle">📋 Add / Update Team Details</h2>
+                    <h2 class="card-title" id="secFormTitle">➕ Add Club Fixture Secretary</h2>
                     <div style="font-size:0.8rem; color:var(--muted); margin-top:2px;">
-                        Store club ground addresses (for Google Maps links on away games), Fixtures Secretary contact details, and notes. Only visible in Secretary Mode.
+                        Add a new club below, or click any existing club row (or <strong>Edit</strong>) in the directory to edit its details without replacing blank fields.
                     </div>
                 </div>
                 <button type="button" id="secFormResetBtn" class="btn-action btn-neutral" style="display:none;" onclick="resetSecretaryForm()">
@@ -8326,7 +8445,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 <div>
                     <h2 class="card-title">📋 Club Fixture Secretaries ({{ club_secretaries|length }})</h2>
                     <div style="font-size:0.8rem; color:var(--muted); margin-top:2px;">
-                        {{ secretaries_filled_count }} of {{ club_secretaries|length }} club(s) have details saved
+                        {{ secretaries_filled_count }} of {{ club_secretaries|length }} club(s) have details saved &middot; Click any row or Edit to modify
                     </div>
                 </div>
                 <input type="search" id="secSearchInput" placeholder="Filter clubs or names..." oninput="filterSecretariesTable(this.value)" style="width:220px; margin-bottom:0; padding:7px 10px; font-size:0.84rem;">
@@ -8347,7 +8466,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                     </thead>
                     <tbody>
                         {% for s in club_secretaries %}
-                        <tr class="sec-row" data-search="{{ (s.club_name ~ ' ' ~ s.contact_name ~ ' ' ~ s.contact_email ~ ' ' ~ s.contact_phone ~ ' ' ~ s.address ~ ' ' ~ s.notes)|lower }}">
+                        <tr class="sec-row" style="cursor:pointer;" onclick="editClubSecretaryFromRow(event, this)" data-search="{{ (s.club_name ~ ' ' ~ s.contact_name ~ ' ' ~ s.contact_email ~ ' ' ~ s.contact_phone ~ ' ' ~ s.address ~ ' ' ~ s.notes)|lower }}">
                             <td><strong>{{ s.club_name }}</strong></td>
                             <td>
                                 {% if s.contact_name %}
@@ -8380,7 +8499,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                             </td>
                             <td style="font-size:0.8rem; color:var(--muted); max-width:180px;">{{ s.notes or '—' }}</td>
                             <td style="text-align:right; white-space:nowrap;">
-                                <button type="button" class="btn-action btn-neutral"
+                                <button type="button" class="btn-action btn-neutral js-edit-sec-btn"
                                     data-id="{{ s.id }}"
                                     data-club="{{ s.club_name }}"
                                     data-name="{{ s.contact_name }}"
@@ -8388,6 +8507,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                                     data-phone="{{ s.contact_phone }}"
                                     data-address="{{ s.address }}"
                                     data-notes="{{ s.notes }}"
+                                    data-next="/?view=secretaries"
                                     onclick="editClubSecretary(this)">
                                     ✏️ Edit
                                 </button>
@@ -8782,13 +8902,16 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 <p style="font-size:0.86rem; color:var(--muted); margin-top:0;">
                     Enter your Fixtures Secretary password or PIN to manage 2027 dates, approve visiting club requests, and edit confirmed fixtures.
                 </p>
+                <div id="secPinLockoutBanner" class="js-pin-lockout-banner" style="{% if pin_lockout_remaining <= 0 %}display:none;{% endif %} background:#fef2f2; border:1px solid #fecaca; color:#991b1b; border-radius:6px; padding:10px 12px; font-size:0.84rem; margin-bottom:12px;">
+                    Too many incorrect PIN entries. Please wait <strong id="secPinCountdown" class="js-pin-countdown tabular-nums">{{ pin_lockout_remaining }}</strong>s before trying again.
+                </div>
                 <form method="POST" action="/secretary/login">
                     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                     <input type="hidden" name="next_view" value="{{ active_view }}">
                     <label for="secPassInput">Secretary Password / PIN</label>
-                    <input type="password" id="secPassInput" name="passcode" placeholder="Enter password or PIN" required autocomplete="current-password">
+                    <input type="password" id="secPassInput" name="passcode" class="js-pin-input" placeholder="Enter password or PIN" required autocomplete="current-password" {% if pin_lockout_remaining > 0 %}disabled{% endif %}>
                     <div style="display:flex; gap:10px; align-items:center;">
-                        <button type="submit" class="btn-submit" style="flex:1;">🔓 Unlock Secretary Mode</button>
+                        <button type="submit" id="secLoginSubmitBtn" class="btn-submit js-pin-submit" style="flex:1;" {% if pin_lockout_remaining > 0 %}disabled{% endif %}>🔓 Unlock Secretary Mode</button>
                         <button type="button" class="btn-action btn-secondary" style="padding:12px 14px;" onclick="closeModal('secretaryAuthModal')">Cancel</button>
                     </div>
                 </form>
@@ -8796,6 +8919,63 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         </div>
     </div>
 </div>
+
+{% if is_secretary %}
+<!-- ====================================================== -->
+<!-- MODAL 2B: EDIT SECRETARY / TEAM DETAILS RECORD         -->
+<!-- ====================================================== -->
+<div class="modal-backdrop" id="editSecretaryModal">
+    <div class="modal-box" style="max-width:580px;">
+        <div class="modal-header">
+            <div>
+                <h3 style="margin:0;">✏️ Edit Secretary Record</h3>
+                <div id="modalSecSubtitle" style="font-size:0.78rem; opacity:0.88; margin-top:2px;"></div>
+            </div>
+            <button type="button" class="modal-close" onclick="closeModal('editSecretaryModal')">&times;</button>
+        </div>
+        <div class="modal-body">
+            <form method="POST" action="/secretaries/save" id="editSecretaryModalForm">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="secretary_id" id="modalSecEditId" value="">
+                <input type="hidden" name="next_url" id="modalSecEditNextUrl" value="/?view=secretaries">
+
+                <div class="form-row-2">
+                    <div>
+                        <label for="modalSecClubName">Club / Team Name *</label>
+                        <input type="text" id="modalSecClubName" name="club_name" required maxlength="120">
+                    </div>
+                    <div>
+                        <label for="modalSecContactName">Fixture Secretary Name</label>
+                        <input type="text" id="modalSecContactName" name="contact_name" placeholder="Full name" maxlength="120">
+                    </div>
+                </div>
+
+                <div class="form-row-2">
+                    <div>
+                        <label for="modalSecContactEmail">Email Address</label>
+                        <input type="email" id="modalSecContactEmail" name="contact_email" placeholder="secretary@club.uk" maxlength="160">
+                    </div>
+                    <div>
+                        <label for="modalSecContactPhone">Phone Number</label>
+                        <input type="tel" id="modalSecContactPhone" name="contact_phone" placeholder="Phone / mobile number" maxlength="40">
+                    </div>
+                </div>
+
+                <label for="modalSecAddress">Club Ground Address (Used for Away Games &amp; Google Maps Link)</label>
+                <input type="text" id="modalSecAddress" name="address" placeholder="Street, village/town, postcode" maxlength="300">
+
+                <label for="modalSecNotes">Notes</label>
+                <input type="text" id="modalSecNotes" name="notes" placeholder="Preferred match days, parking, assistant contact..." maxlength="400">
+
+                <div style="display:flex; justify-content:flex-end; gap:10px; flex-wrap:wrap; margin-top:16px; padding-top:12px; border-top:1px solid var(--border);">
+                    <button type="button" class="btn-action btn-neutral" onclick="closeModal('editSecretaryModal')">Cancel</button>
+                    <button type="submit" class="btn-submit" style="width:auto; padding:10px 20px;">💾 Save Changes</button>
+                </div>
+            </form>
+        </div>
+    </div>
+</div>
+{% endif %}
 
 <!-- ====================================================== -->
 <!-- MODAL 3: SECRETARY EDIT SLOT MODAL                     -->
@@ -9263,7 +9443,28 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         }
     }
 
+    function openSecretaryEditModalFromData(d, defaultNextUrl) {
+        const modal = document.getElementById('editSecretaryModal');
+        if (!modal) return false;
+        const setVal = function(id, v) { const el = document.getElementById(id); if (el) el.value = v || ''; };
+        setVal('modalSecEditId', d.id);
+        setVal('modalSecEditNextUrl', d.next || defaultNextUrl || '/?view=secretaries');
+        setVal('modalSecClubName', d.club);
+        setVal('modalSecContactName', d.name);
+        setVal('modalSecContactEmail', d.email);
+        setVal('modalSecContactPhone', d.phone);
+        setVal('modalSecAddress', d.address);
+        setVal('modalSecNotes', d.notes);
+        const sub = document.getElementById('modalSecSubtitle');
+        if (sub) sub.textContent = d.club || '';
+        openModal('editSecretaryModal');
+        const nameInput = document.getElementById('modalSecContactName');
+        if (nameInput) setTimeout(function() { nameInput.focus(); }, 60);
+        return true;
+    }
+
     function editClubSecretary(btn) {
+        if (openSecretaryEditModalFromData(btn.dataset, '/?view=secretaries')) return;
         const d = btn.dataset;
         document.getElementById('secEditId').value = d.id || '';
         document.getElementById('secClubName').value = d.club || '';
@@ -9277,6 +9478,14 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         document.getElementById('secFormResetBtn').style.display = 'inline-flex';
         const card = document.getElementById('secFormCard');
         if (card) card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+
+    function editClubSecretaryFromRow(event, rowEl) {
+        if (event && event.target && event.target.closest('a, button, input, select, textarea, form, label')) {
+            return;
+        }
+        const editBtn = rowEl ? rowEl.querySelector('.js-edit-sec-btn') : null;
+        if (editBtn) editClubSecretary(editBtn);
     }
 
     function resetSecretaryForm() {
@@ -9547,6 +9756,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     }
 
     function editTeamDetails(btn) {
+        if (openSecretaryEditModalFromData(btn.dataset, '/?view=fixtures&team_details=1')) return;
         switchAddressTab('single');
         const d = btn.dataset;
         const setVal = function(id, v) { const el = document.getElementById(id); if (el) el.value = v || ''; };
@@ -9568,6 +9778,14 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             clubInput.focus();
             clubInput.scrollIntoView({ behavior: 'smooth', block: 'center' });
         }
+    }
+
+    function editTeamDetailsFromRow(event, rowEl) {
+        if (event && event.target && event.target.closest('a, button, input, select, textarea, form, label')) {
+            return;
+        }
+        const editBtn = rowEl ? rowEl.querySelector('.js-edit-sec-btn') : null;
+        if (editBtn) editTeamDetails(editBtn);
     }
 
     function resetTeamDetailsForm() {
@@ -9914,6 +10132,47 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             btn.textContent = expanded ? 'Show fewer news items' : ('Show all ' + total + ' news items');
         }
     }
+
+    (function initPinLockoutCountdown() {
+        let remaining = {{ pin_lockout_remaining|int }};
+        const shouldOpenSecModal = {{ 'true' if open_sec_login else 'false' }};
+        if (shouldOpenSecModal) {
+            openModal('secretaryAuthModal');
+        }
+        if (remaining <= 0) return;
+
+        const banners = document.querySelectorAll('.js-pin-lockout-banner');
+        const counters = document.querySelectorAll('.js-pin-countdown');
+        const inputs = document.querySelectorAll('.js-pin-input');
+        const submits = document.querySelectorAll('.js-pin-submit');
+
+        function syncState() {
+            if (remaining > 0) {
+                banners.forEach(function(b) { b.style.display = 'block'; });
+                counters.forEach(function(c) { c.textContent = String(remaining); });
+                inputs.forEach(function(i) { i.disabled = true; });
+                submits.forEach(function(s) { s.disabled = true; });
+            } else {
+                banners.forEach(function(b) { b.style.display = 'none'; });
+                inputs.forEach(function(i) { i.disabled = false; });
+                submits.forEach(function(s) { s.disabled = false; });
+                if (shouldOpenSecModal) {
+                    const secInp = document.getElementById('secPassInput');
+                    if (secInp) secInp.focus();
+                }
+            }
+        }
+
+        syncState();
+        const timerId = setInterval(function() {
+            remaining -= 1;
+            if (remaining <= 0) {
+                remaining = 0;
+                clearInterval(timerId);
+            }
+            syncState();
+        }, 1000);
+    })();
 </script>
 </body>
 </html>
