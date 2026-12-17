@@ -7690,6 +7690,14 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                                 </td>
                                 <td style="font-size:0.8rem; color:var(--muted); max-width:190px;">{{ s.notes or '—' }}</td>
                                 <td style="text-align:right; white-space:nowrap;">
+                                    <button type="button" class="btn-action btn-primary"
+                                        data-club="{{ s.club_name }}"
+                                        data-name="{{ s.contact_name }}"
+                                        data-email="{{ s.contact_email }}"
+                                        onclick="openDraftEmailModal(this)"
+                                        title="Draft fixture invitation email">
+                                        ✉️ Draft Email
+                                    </button>
                                     <button type="button" class="btn-action btn-view-scorecard js-edit-sec-btn"
                                         data-id="{{ s.id }}"
                                         data-club="{{ s.club_name }}"
@@ -8959,6 +8967,14 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                             </td>
                             <td style="font-size:0.8rem; color:var(--muted); max-width:180px;">{{ s.notes or '—' }}</td>
                             <td style="text-align:right; white-space:nowrap;">
+                                <button type="button" class="btn-action btn-primary"
+                                    data-club="{{ s.club_name }}"
+                                    data-name="{{ s.contact_name }}"
+                                    data-email="{{ s.contact_email }}"
+                                    onclick="openDraftEmailModal(this)"
+                                    title="Draft fixture invitation email">
+                                    ✉️ Draft Email
+                                </button>
                                 <button type="button" class="btn-action btn-neutral js-edit-sec-btn"
                                     data-id="{{ s.id }}"
                                     data-club="{{ s.club_name }}"
@@ -9538,11 +9554,59 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 <label for="modalSecNotes">Notes</label>
                 <input type="text" id="modalSecNotes" name="notes" placeholder="Preferred match days, parking, assistant contact..." maxlength="400">
 
-                <div style="display:flex; justify-content:flex-end; gap:10px; flex-wrap:wrap; margin-top:16px; padding-top:12px; border-top:1px solid var(--border);">
-                    <button type="button" class="btn-action btn-neutral" onclick="closeModal('editSecretaryModal')">Cancel</button>
-                    <button type="submit" class="btn-submit" style="width:auto; padding:10px 20px;">💾 Save Changes</button>
+                <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; margin-top:16px; padding-top:12px; border-top:1px solid var(--border);">
+                    <button type="button" class="btn-action btn-secondary" onclick="openDraftEmailFromEditModal()">✉️ Draft Email</button>
+                    <div style="display:flex; gap:10px; flex-wrap:wrap;">
+                        <button type="button" class="btn-action btn-neutral" onclick="closeModal('editSecretaryModal')">Cancel</button>
+                        <button type="submit" class="btn-submit" style="width:auto; padding:10px 20px;">💾 Save Changes</button>
+                    </div>
                 </div>
             </form>
+        </div>
+    </div>
+</div>
+
+<!-- ====================================================== -->
+<!-- MODAL 2C: DRAFT FIXTURE INVITATION EMAIL               -->
+<!-- ====================================================== -->
+<div class="modal-backdrop" id="draftEmailModal">
+    <div class="modal-box" style="max-width:600px;">
+        <div class="modal-header">
+            <div>
+                <h3 style="margin:0;">✉️ Draft Fixture Email</h3>
+                <div id="draftEmailSubtitle" style="font-size:0.78rem; opacity:0.88; margin-top:2px;"></div>
+            </div>
+            <button type="button" class="modal-close" onclick="closeModal('draftEmailModal')">&times;</button>
+        </div>
+        <div class="modal-body">
+            <div class="form-row-2">
+                <div>
+                    <label for="draftEmailTo">To</label>
+                    <div style="display:flex; gap:6px; align-items:center; margin-bottom:12px;">
+                        <input type="email" id="draftEmailTo" placeholder="secretary@club.uk" style="margin-bottom:0;" oninput="syncDraftEmailMailto()">
+                        <button type="button" class="btn-action btn-neutral" style="padding:8px 10px; white-space:nowrap;" onclick="copyTextValue(document.getElementById('draftEmailTo').value, this)">Copy</button>
+                    </div>
+                </div>
+                <div>
+                    <label for="draftEmailSubject">Subject</label>
+                    <div style="display:flex; gap:6px; align-items:center; margin-bottom:12px;">
+                        <input type="text" id="draftEmailSubject" style="margin-bottom:0;" oninput="syncDraftEmailMailto()">
+                        <button type="button" class="btn-action btn-neutral" style="padding:8px 10px; white-space:nowrap;" onclick="copyTextValue(document.getElementById('draftEmailSubject').value, this)">Copy</button>
+                    </div>
+                </div>
+            </div>
+
+            <label for="draftEmailBody">Email Message</label>
+            <textarea id="draftEmailBody" rows="12" style="font-family:inherit; line-height:1.5; background:#f8fafc;" oninput="syncDraftEmailMailto()"></textarea>
+
+            <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center; justify-content:space-between; margin-top:4px;">
+                <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
+                    <a id="draftEmailMailtoLink" href="mailto:" class="btn-action btn-primary" style="padding:10px 16px;">📧 Open in Email App</a>
+                    <button type="button" class="btn-action btn-secondary" style="padding:10px 16px;" onclick="copyDraftEmailBody(this)">📋 Copy Email Text</button>
+                    <span id="draftEmailCopyFeedback" style="font-size:0.82rem; font-weight:700; color:#166534;"></span>
+                </div>
+                <button type="button" class="btn-action btn-neutral" style="padding:10px 14px;" onclick="closeModal('draftEmailModal')">Close</button>
+            </div>
         </div>
     </div>
 </div>
@@ -9811,6 +9875,114 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     const SEASON_END_ISO = {{ season_end_iso|tojson }};
     const SEASON_RANGE_LONG = {{ season_range_long|tojson }};
     const DEFAULT_FIXTURE_NOTES = {{ default_fixture_notes|tojson }};
+    const CALENDAR_INVITE_URL = {% if is_secretary %}{{ calendar_invite_url|tojson }}{% else %}""{% endif %};
+
+    function extractFirstName(fullName) {
+        const cleaned = (fullName || '').trim().replace(/\\s+/g, ' ');
+        if (!cleaned) return 'Fixtures Secretary';
+        const parts = cleaned.split(' ');
+        const titles = ['mr', 'mrs', 'ms', 'miss', 'dr', 'prof', 'rev', 'sir', 'dame'];
+        if (parts.length > 1 && titles.indexOf(parts[0].toLowerCase().replace(/\\.$/, '')) !== -1) {
+            return parts[1];
+        }
+        return parts[0];
+    }
+
+    function buildSecretaryDraftEmail(clubName, contactName, contactEmail) {
+        const firstName = extractFirstName(contactName);
+        const yearStr = String(ACTIVE_SEASON_YEAR);
+        const inviteUrl = (CALENDAR_INVITE_URL || '').trim();
+        const subject = 'Northwick (Blockley) BC - ' + yearStr + ' Fixtures';
+        const lines = [
+            'Dear ' + firstName,
+            '',
+            'I am the Fixtures Secretary at Northwick (Blockley) BC and am reaching out to arrange fixtures for ' + yearStr + '. Below is a link to our fixture calendar where you can check availability and reserve a slot, or contact me by return of email, or call 07799 606079.'
+        ];
+        if (inviteUrl) {
+            lines.push('');
+            lines.push(inviteUrl);
+        }
+        lines.push(
+            '',
+            'I look forward to hearing from you.',
+            '',
+            'Regards',
+            '',
+            'Chris Blewitt'
+        );
+        return {
+            to: (contactEmail || '').trim(),
+            subject: subject,
+            body: lines.join('\\n')
+        };
+    }
+
+    function syncDraftEmailMailto() {
+        const toEl = document.getElementById('draftEmailTo');
+        const subjEl = document.getElementById('draftEmailSubject');
+        const bodyEl = document.getElementById('draftEmailBody');
+        const linkEl = document.getElementById('draftEmailMailtoLink');
+        if (!linkEl) return;
+        const toVal = toEl ? toEl.value.trim() : '';
+        const subjVal = subjEl ? subjEl.value : '';
+        const bodyVal = bodyEl ? bodyEl.value : '';
+        const params = [];
+        if (subjVal) params.push('subject=' + encodeURIComponent(subjVal));
+        if (bodyVal) params.push('body=' + encodeURIComponent(bodyVal));
+        linkEl.href = 'mailto:' + encodeURIComponent(toVal) + (params.length ? '?' + params.join('&') : '');
+    }
+
+    function openDraftEmailWithData(clubName, contactName, contactEmail) {
+        const draft = buildSecretaryDraftEmail(clubName, contactName, contactEmail);
+        const subEl = document.getElementById('draftEmailSubtitle');
+        const toEl = document.getElementById('draftEmailTo');
+        const subjEl = document.getElementById('draftEmailSubject');
+        const bodyEl = document.getElementById('draftEmailBody');
+        const fbEl = document.getElementById('draftEmailCopyFeedback');
+        if (subEl) subEl.textContent = (clubName || 'Club') + (contactName ? ' · ' + contactName : '');
+        if (toEl) toEl.value = draft.to;
+        if (subjEl) subjEl.value = draft.subject;
+        if (bodyEl) bodyEl.value = draft.body;
+        if (fbEl) fbEl.textContent = '';
+        syncDraftEmailMailto();
+        openModal('draftEmailModal');
+    }
+
+    function openDraftEmailModal(btn) {
+        const d = btn ? btn.dataset : {};
+        openDraftEmailWithData(d.club || '', d.name || '', d.email || '');
+    }
+
+    function openDraftEmailFromEditModal() {
+        const club = (document.getElementById('modalSecClubName') || {}).value || '';
+        const name = (document.getElementById('modalSecContactName') || {}).value || '';
+        const email = (document.getElementById('modalSecContactEmail') || {}).value || '';
+        closeModal('editSecretaryModal');
+        openDraftEmailWithData(club, name, email);
+    }
+
+    function copyDraftEmailBody(btn) {
+        const bodyEl = document.getElementById('draftEmailBody');
+        const fbEl = document.getElementById('draftEmailCopyFeedback');
+        if (!bodyEl) return;
+        const done = function() {
+            if (fbEl) {
+                fbEl.textContent = '✅ Copied!';
+                setTimeout(function() { fbEl.textContent = ''; }, 2500);
+            }
+        };
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(bodyEl.value).then(done).catch(function() {
+                bodyEl.select();
+                document.execCommand('copy');
+                done();
+            });
+        } else {
+            bodyEl.select();
+            document.execCommand('copy');
+            done();
+        }
+    }
 
     document.addEventListener('DOMContentLoaded', function() {
         const dateInput = document.getElementById('match_date');
