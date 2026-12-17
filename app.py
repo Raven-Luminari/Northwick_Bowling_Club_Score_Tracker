@@ -2095,18 +2095,22 @@ def get_calendar_2027_data(conn, month_filter: str, dow_filter: str, state_filte
         "=" * 54,
     ]
     if not confirmed_slots:
+        summary_lines.append("")
         summary_lines.append(f"No confirmed {active_year} fixtures yet.")
     else:
         for cs in confirmed_slots:
-            venue_tag = cs['venue'] or 'TBC'
-            time_tag = f" | {cs['start_time']}" if cs['start_time'] else ""
-            type_tag = f" [{cs['match_type']}]" if cs['match_type'] else ""
-            line = f"{cs['day_of_week']} {cs['short_date']} {active_year} | vs {cs['opponent'] or 'TBC'} ({venue_tag}){type_tag}{time_tag}"
+            opp = cs['opponent'] or 'TBC'
+            parts = [f"{cs['day_of_week']} {cs['short_date']} {active_year} {opp}"]
+            if cs['match_type']:
+                parts.append(f"[{cs['match_type']}]")
+            if cs['start_time']:
+                parts.append(cs['start_time'])
             if cs['venue'] == 'Away' and cs.get('display_address'):
-                line += f" | Address: {cs['display_address']} ({cs['maps_url']})"
-            if cs['public_notes']:
-                line += f" — {cs['public_notes']}"
-            summary_lines.append(line)
+                parts.append(f"Away @ {cs['display_address']}")
+            else:
+                parts.append(cs['venue'] or 'TBC')
+            summary_lines.append("")
+            summary_lines.append("  ".join(parts))
     fixture_summary_text = "\n".join(summary_lines)
 
     return {
