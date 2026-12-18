@@ -7,8 +7,10 @@ Website: https://northwickbowlingclub.uk/
 """
 
 import calendar as py_calendar
+import csv
 import hashlib
 import hmac
+import io
 import math
 import os
 import re
@@ -469,6 +471,7 @@ def empty_calendar_data() -> dict:
         'counts': {'available': 0, 'pending': 0, 'confirmed': 0, 'club_event': 0, 'blocked': 0},
         'filtered_total': 0,
         'fixture_summary_text': '',
+        'fixture_summary_by_club_text': '',
     }
 
 
@@ -2171,6 +2174,45 @@ def get_calendar_2027_data(conn, month_filter: str, dow_filter: str, state_filte
             summary_lines.append("  ".join(parts))
     fixture_summary_text = "\n".join(summary_lines)
 
+    # Confirmed fixtures summary sorted & grouped by Club Name
+    club_summary_lines = [
+        "NORTHWICK BOWLING CLUB (Blockley, Moreton-in-Marsh, GL56 9BB)",
+        f"{active_year} Season Confirmed Fixtures by Club ({range_label})",
+        "=" * 62,
+    ]
+    if not confirmed_slots:
+        club_summary_lines.append("")
+        club_summary_lines.append(f"No confirmed {active_year} fixtures yet.")
+    else:
+        grouped_by_club = {}
+        for cs in confirmed_slots:
+            club_name = (cs['opponent'] or 'TBC').strip() or 'TBC'
+            key = club_name.lower()
+            if key not in grouped_by_club:
+                grouped_by_club[key] = {'name': club_name, 'items': []}
+            grouped_by_club[key]['items'].append(cs)
+
+        for key in sorted(grouped_by_club.keys()):
+            grp = grouped_by_club[key]
+            items = sorted(grp['items'], key=lambda x: x['slot_date'])
+            cnt = len(items)
+            club_summary_lines.append("")
+            club_summary_lines.append(f"{grp['name']} ({cnt} fixture{'' if cnt == 1 else 's'})")
+            for cs in items:
+                parts = [f"  {cs['day_of_week']} {cs['short_date']} {active_year}"]
+                if cs['match_type']:
+                    parts.append(f"[{cs['match_type']}]")
+                if cs['start_time']:
+                    parts.append(cs['start_time'])
+                if cs.get('bowling_format'):
+                    parts.append(cs['bowling_format'])
+                if cs['venue'] == 'Away' and cs.get('display_address'):
+                    parts.append(f"Away @ {cs['display_address']}")
+                else:
+                    parts.append(cs['venue'] or 'TBC')
+                club_summary_lines.append("  ".join(parts))
+    fixture_summary_by_club_text = "\n".join(club_summary_lines)
+
     return {
         'counts': counts,
         'months_grouped': months_grouped,
@@ -2179,6 +2221,7 @@ def get_calendar_2027_data(conn, month_filter: str, dow_filter: str, state_filte
         'pending_requests': pending_requests,
         'confirmed_count': len(confirmed_slots),
         'fixture_summary_text': fixture_summary_text,
+        'fixture_summary_by_club_text': fixture_summary_by_club_text,
     }
 
 
@@ -4125,9 +4168,17 @@ def export_calendar_ics():
     )
 
 
+def _csv_safe_cell(val) -> str:
+    """Sanitizes a CSV cell value to prevent spreadsheet formula injection."""
+    s = '' if val is None else str(val).strip()
+    if s and s[0] in ('=', '+', '-', '@', '\t', '\r'):
+        return "'" + s
+    return s
+
+
 @app.route('/calendar/export.txt')
 def export_calendar_txt():
-    """Exports a clean plain-text summary of confirmed active-season fixtures."""
+    """Exports a clean plain-text summary of confirmed active-season fixtures (by date or by club)."""
     conn = get_db()
     if not can_access_calendar(conn):
         conn.close()
@@ -4135,10 +4186,83 @@ def export_calendar_txt():
     active_year = get_active_season_year(conn)
     cal_data = get_calendar_2027_data(conn, 'all', 'all_days', 'Confirmed', False, season_year=active_year)
     conn.close()
+    sort_by = request.args.get('sort', 'date').strip().lower()
+    if sort_by == 'club':
+        body = cal_data['fixture_summary_by_club_text'] + '\n'
+        fname = f"northwick_bc_{active_year}_fixtures_by_club.txt"
+    else:
+        body = cal_data['fixture_summary_text'] + '\n'
+        fname = f"northwick_bc_{active_year}_fixtures.txt"
     return Response(
-        cal_data['fixture_summary_text'] + '\n',
+        body,
         mimetype='text/plain; charset=utf-8',
-        headers={'Content-Disposition': f'attachment; filename="northwick_bc_{active_year}_fixtures.txt"'}
+        headers={'Content-Disposition': f'attachment; filename="{fname}"'}
+    )
+
+
+@app.route('/calendar/export.csv')
+def export_calendar_csv():
+    """Exports confirmed active-season fixtures as a CSV file (sorted by date or by club name)."""
+    conn = get_db()
+    if not can_access_calendar(conn):
+        conn.close()
+        abort(404)
+    active_year = get_active_season_year(conn)
+    season_start, season_end = get_season_bounds(active_year)
+    addr_map = get_club_addresses_map(conn)
+    sort_by = request.args.get('sort', 'date').strip().lower()
+    order_sql = 'LOWER(COALESCE(opponent, \'\')) ASC, slot_date ASC' if sort_by == 'club' else 'slot_date ASC'
+    confirmed = conn.execute(f'''
+        SELECT slot_date, day_of_week, opponent, venue, venue_address, match_type, bowling_format, start_time, public_notes
+        FROM calendar_slots
+        WHERE state = 'Confirmed' AND slot_date >= ? AND slot_date <= ?
+        ORDER BY {order_sql}
+    ''', (season_start.isoformat(), season_end.isoformat())).fetchall()
+    conn.close()
+
+    output = io.StringIO()
+    writer = csv.writer(output, lineterminator='\r\n')
+    writer.writerow([
+        'Date',
+        'Day',
+        'Club Name',
+        'Start Time',
+        'Venue',
+        'Competition',
+        'Bowling Format',
+        'Ground Address',
+        'Notes',
+    ])
+    for row in confirmed:
+        opp = (row['opponent'] or 'TBC').strip()
+        venue = (row['venue'] or 'Home').strip()
+        mtype = (row['match_type'] or 'Friendly').strip()
+        bfmt = normalize_bowling_format(row['bowling_format'] or '', mtype)
+        if venue == 'Away':
+            ground_addr = resolve_away_address(row['venue_address'] or '', opp, addr_map, prefer_directory=True)
+        else:
+            ground_addr = HOME_GROUND_ADDRESS
+        writer.writerow([
+            _csv_safe_cell(row['slot_date']),
+            _csv_safe_cell(row['day_of_week']),
+            _csv_safe_cell(opp),
+            _csv_safe_cell(row['start_time'] or ''),
+            _csv_safe_cell(venue),
+            _csv_safe_cell(mtype),
+            _csv_safe_cell(bfmt),
+            _csv_safe_cell(ground_addr),
+            _csv_safe_cell(row['public_notes'] or ''),
+        ])
+
+    fname = (
+        f"northwick_bc_{active_year}_fixtures_by_club.csv"
+        if sort_by == 'club'
+        else f"northwick_bc_{active_year}_fixtures.csv"
+    )
+    return Response(
+        output.getvalue(),
+        mimetype='text/csv; charset=utf-8',
+        headers={'Content-Disposition': f'attachment; filename="{fname}"'}
     )
 
 
@@ -10104,19 +10228,25 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 <!-- MODAL 6: COPY / EXPORT FIXTURE SUMMARY                 -->
 <!-- ====================================================== -->
 <div class="modal-backdrop" id="summaryModal" onclick="backdropClose(event, 'summaryModal')">
-    <div class="modal-box">
+    <div class="modal-box" style="max-width:660px;">
         <div class="modal-header">
             <h3>📋 {{ active_season_year }} Confirmed Fixtures Summary</h3>
             <button type="button" class="modal-close" onclick="closeModal('summaryModal')">&times;</button>
         </div>
         <div class="modal-body">
             <p style="font-size:0.84rem; color:var(--muted); margin-top:0;">
-                Copy this summary to share by email or WhatsApp, or download the calendar file.
+                Switch between fixtures ordered by date or grouped by club name, copy to share, or download as .txt, .csv, or .ics.
             </p>
-            <textarea id="fixtureSummaryText" rows="10" readonly style="font-family:monospace; font-size:0.8rem; background:#f8fafc;">{{ cal_data.fixture_summary_text }}</textarea>
+            <div class="import-mode-tabs" style="margin-bottom:10px;">
+                <button type="button" id="tabSummaryByDate" class="import-mode-btn active" onclick="switchFixtureSummaryTab('date')">📅 By Date</button>
+                <button type="button" id="tabSummaryByClub" class="import-mode-btn" onclick="switchFixtureSummaryTab('club')">🏛️ By Club Name</button>
+            </div>
+            <textarea id="fixtureSummaryText" rows="12" readonly style="font-family:monospace; font-size:0.8rem; background:#f8fafc;">{{ cal_data.fixture_summary_text }}</textarea>
+            <textarea id="fixtureSummaryByClubText" rows="12" readonly style="display:none; font-family:monospace; font-size:0.8rem; background:#f8fafc;">{{ cal_data.fixture_summary_by_club_text }}</textarea>
             <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
                 <button type="button" class="btn-action btn-primary" onclick="copyFixtureSummary()">📋 Copy to Clipboard</button>
-                <a href="/calendar/export.txt" class="btn-action btn-secondary">📄 Download .txt</a>
+                <a id="summaryExportTxtLink" href="/calendar/export.txt" class="btn-action btn-secondary">📄 Download .txt</a>
+                <a id="summaryExportCsvLink" href="/calendar/export.csv" class="btn-action btn-secondary">📊 Download .csv</a>
                 <a href="/calendar/export.ics" class="btn-action btn-secondary">📆 Download .ics Calendar</a>
                 <span id="copyFeedback" style="font-size:0.82rem; font-weight:700; color:#166534;"></span>
             </div>
@@ -11018,8 +11148,37 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         openModal('declineModal');
     }
 
+    let activeFixtureSummaryMode = 'date';
+
+    function switchFixtureSummaryTab(mode) {
+        activeFixtureSummaryMode = (mode === 'club') ? 'club' : 'date';
+        const byDateTa = document.getElementById('fixtureSummaryText');
+        const byClubTa = document.getElementById('fixtureSummaryByClubText');
+        const tabDate = document.getElementById('tabSummaryByDate');
+        const tabClub = document.getElementById('tabSummaryByClub');
+        const txtLink = document.getElementById('summaryExportTxtLink');
+        const csvLink = document.getElementById('summaryExportCsvLink');
+        const fb = document.getElementById('copyFeedback');
+        if (fb) fb.textContent = '';
+        if (activeFixtureSummaryMode === 'club') {
+            if (byDateTa) byDateTa.style.display = 'none';
+            if (byClubTa) byClubTa.style.display = 'block';
+            if (tabDate) tabDate.classList.remove('active');
+            if (tabClub) tabClub.classList.add('active');
+            if (txtLink) txtLink.href = '/calendar/export.txt?sort=club';
+            if (csvLink) csvLink.href = '/calendar/export.csv?sort=club';
+        } else {
+            if (byDateTa) byDateTa.style.display = 'block';
+            if (byClubTa) byClubTa.style.display = 'none';
+            if (tabDate) tabDate.classList.add('active');
+            if (tabClub) tabClub.classList.remove('active');
+            if (txtLink) txtLink.href = '/calendar/export.txt';
+            if (csvLink) csvLink.href = '/calendar/export.csv';
+        }
+    }
+
     function copyFixtureSummary() {
-        const ta = document.getElementById('fixtureSummaryText');
+        const ta = document.getElementById(activeFixtureSummaryMode === 'club' ? 'fixtureSummaryByClubText' : 'fixtureSummaryText');
         const fb = document.getElementById('copyFeedback');
         if (!ta) return;
         if (navigator.clipboard && navigator.clipboard.writeText) {
