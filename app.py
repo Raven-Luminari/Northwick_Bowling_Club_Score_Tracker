@@ -90,6 +90,8 @@ DEFAULT_SEASON_YEAR = 2027
 SEASON_2027_START = date(2027, 4, 29)
 HOME_GROUND_ADDRESS = "Northwick Bowling Club, Blockley, Moreton-in-Marsh, GL56 9BB"
 DEFAULT_FIXTURE_NOTES = "4 Rinks of Triples Format. Grey trousers/skirt/shorts & club colours top"
+BOWLING_FORMATS = ['4x Triples', '3x Rinks']
+DEFAULT_BOWLING_FORMAT = '4x Triples'
 SEASON_2027_END = date(2027, 9, 30)
 TARGET_WEEKDAYS = {6, 1, 3}  # Sunday (6), Tuesday (1), Thursday (3)
 DAY_NAMES = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
@@ -592,6 +594,7 @@ def init_db():
             opponent TEXT NOT NULL,
             venue TEXT NOT NULL DEFAULT 'Home',
             match_type TEXT NOT NULL DEFAULT 'NCL',
+            bowling_format TEXT NOT NULL DEFAULT '4x Triples',
             match_id INTEGER
         )
     ''')
@@ -616,6 +619,7 @@ def init_db():
             venue TEXT DEFAULT '',
             match_type TEXT DEFAULT 'Friendly',
             format_rinks TEXT DEFAULT '',
+            bowling_format TEXT NOT NULL DEFAULT '4x Triples',
             start_time TEXT DEFAULT '',
             event_title TEXT DEFAULT '',
             public_notes TEXT DEFAULT '',
@@ -638,6 +642,7 @@ def init_db():
             contact_phone TEXT DEFAULT '',
             preferred_venue TEXT NOT NULL DEFAULT 'Flexible',
             format_rinks TEXT NOT NULL DEFAULT '',
+            bowling_format TEXT NOT NULL DEFAULT '4x Triples',
             proposed_time TEXT NOT NULL DEFAULT '',
             notes TEXT DEFAULT '',
             status TEXT NOT NULL DEFAULT 'Pending',
@@ -723,10 +728,14 @@ def init_db():
         cursor.execute("ALTER TABLE fixtures ADD COLUMN notes TEXT DEFAULT ''")
     if 'archived' not in fixture_cols:
         cursor.execute("ALTER TABLE fixtures ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
+    if 'bowling_format' not in fixture_cols:
+        cursor.execute("ALTER TABLE fixtures ADD COLUMN bowling_format TEXT NOT NULL DEFAULT '4x Triples'")
 
     slot_cols = [row[1] for row in cursor.execute('PRAGMA table_info(calendar_slots)').fetchall()]
     if 'venue_address' not in slot_cols:
         cursor.execute("ALTER TABLE calendar_slots ADD COLUMN venue_address TEXT DEFAULT ''")
+    if 'bowling_format' not in slot_cols:
+        cursor.execute("ALTER TABLE calendar_slots ADD COLUMN bowling_format TEXT NOT NULL DEFAULT '4x Triples'")
     if 'is_visible' not in slot_cols:
         cursor.execute("ALTER TABLE calendar_slots ADD COLUMN is_visible INTEGER NOT NULL DEFAULT 1")
         # Migrate untouched default non-match days to Available but hidden from default view
@@ -756,6 +765,8 @@ def init_db():
     req_cols = [row[1] for row in cursor.execute('PRAGMA table_info(fixture_requests)').fetchall()]
     if 'venue_address' not in req_cols:
         cursor.execute("ALTER TABLE fixture_requests ADD COLUMN venue_address TEXT DEFAULT ''")
+    if 'bowling_format' not in req_cols:
+        cursor.execute("ALTER TABLE fixture_requests ADD COLUMN bowling_format TEXT NOT NULL DEFAULT '4x Triples'")
 
     sec_cols = [row[1] for row in cursor.execute('PRAGMA table_info(club_secretaries)').fetchall()]
     if 'address' not in sec_cols:
@@ -1546,6 +1557,16 @@ def get_head_to_head_history(conn, opponent: str, exclude_match_id=None):
     }
 
 
+def normalize_bowling_format(value: str, match_type: str = '') -> str:
+    """Normalizes match bowling format to a supported option (defaulting to '4x Triples'; empty for Club Events)."""
+    if match_type in ('Club', 'Club Event'):
+        return ''
+    val = (value or '').strip()
+    if val in BOWLING_FORMATS:
+        return val
+    return DEFAULT_BOWLING_FORMAT
+
+
 def get_fixture_detail(conn, fixture_id: int):
     """Fetches a single fixture with linked scorecard, calendar metadata, event notes, and Maps info."""
     row = conn.execute('''
@@ -1557,6 +1578,7 @@ def get_fixture_detail(conn, fixture_id: int):
             f.match_type,
             f.start_time,
             f.format_rinks,
+            f.bowling_format,
             f.calendar_date,
             f.venue_address,
             f.notes,
@@ -1569,6 +1591,7 @@ def get_fixture_detail(conn, fixture_id: int):
             cs.public_notes as cal_public_notes,
             cs.start_time as cal_start_time,
             cs.format_rinks as cal_format_rinks,
+            cs.bowling_format as cal_bowling_format,
             cs.venue_address as cal_venue_address
         FROM fixtures f
         LEFT JOIN matches m ON (f.match_id = m.id OR (f.fixture_date = m.match_date AND f.opponent = m.opponent))
@@ -1585,6 +1608,8 @@ def get_fixture_detail(conn, fixture_id: int):
         d['match_type'] = 'Club Event'
     if not d.get('start_time') and d.get('cal_start_time'):
         d['start_time'] = d['cal_start_time']
+    raw_bf = (d.get('bowling_format') or '').strip() or (d.get('cal_bowling_format') or '').strip()
+    d['bowling_format'] = normalize_bowling_format(raw_bf, d.get('match_type', ''))
     d['display_notes'] = ((d.get('notes') or '').strip() or (d.get('cal_public_notes') or '').strip())
 
     # Pretty date formatting
@@ -1627,6 +1652,29 @@ def get_fixture_detail(conn, fixture_id: int):
         d['result'] = 'SCHEDULED'
         d['result_class'] = 'outcome-scheduled'
     return d
+
+
+def get_opponent_season_fixtures(conn, opponent_name: str):
+    """Returns all active-season non-Club-Event fixtures against the given opponent, ordered by date."""
+    target_key = normalize_club_key(opponent_name)
+    target_low = (opponent_name or '').strip().lower()
+    if not target_low:
+        return []
+    all_fix = get_fixtures_with_results(conn)
+    matched = []
+    for f in all_fix:
+        if f.get('match_type') in ('Club', 'Club Event'):
+            continue
+        opp = (f.get('opponent') or '').strip()
+        if not opp:
+            continue
+        opp_key = normalize_club_key(opp)
+        if (target_key and opp_key == target_key) or opp.lower() == target_low:
+            item = dict(f)
+            item['pretty_date'] = format_pretty_date(item['fixture_date'])
+            item['short_date'] = format_short_date(item['fixture_date'])
+            matched.append(item)
+    return matched
 
 
 def get_season_stats(conn):
@@ -1707,10 +1755,12 @@ def get_fixtures_with_results(conn):
             f.match_type,
             f.start_time,
             f.format_rinks,
+            f.bowling_format,
             f.calendar_date,
             f.venue_address,
             f.notes,
             cs.public_notes as cal_public_notes,
+            cs.bowling_format as cal_bowling_format,
             m.id as match_id,
             m.home_points,
             m.away_points,
@@ -1733,6 +1783,8 @@ def get_fixtures_with_results(conn):
         seen_fids.add(d['fixture_id'])
         if d.get('match_type') == 'Club':
             d['match_type'] = 'Club Event'
+        raw_bf = (d.get('bowling_format') or '').strip() or (d.get('cal_bowling_format') or '').strip()
+        d['bowling_format'] = normalize_bowling_format(raw_bf, d.get('match_type', ''))
         d['display_notes'] = ((d.get('notes') or '').strip() or (d.get('cal_public_notes') or '').strip())
         if d.get('venue') == 'Away':
             is_club_event = d.get('match_type') in ('Club', 'Club Event')
@@ -1780,9 +1832,9 @@ def infer_match_type(format_rinks: str, explicit_type: str = '') -> str:
     return 'Friendly'
 
 
-def sync_confirmed_slot_to_fixtures(conn, slot_date: str, opponent: str, venue: str, match_type: str, start_time: str = '', format_rinks: str = '', venue_address: str = '', notes: str = ''):
+def sync_confirmed_slot_to_fixtures(conn, slot_date: str, opponent: str, venue: str, match_type: str, start_time: str = '', format_rinks: str = '', venue_address: str = '', notes: str = '', bowling_format: str = DEFAULT_BOWLING_FORMAT):
     """
-    Ensures a Confirmed fixture or Club Event 2027 calendar slot has a linked record in the fixtures table.
+    Ensures a Confirmed fixture or Club Event calendar slot has a linked record in the fixtures table.
     """
     cursor = conn.cursor()
     slot = cursor.execute('SELECT fixture_id, match_id FROM calendar_slots WHERE slot_date = ?', (slot_date,)).fetchone()
@@ -1793,6 +1845,7 @@ def sync_confirmed_slot_to_fixtures(conn, slot_date: str, opponent: str, venue: 
         norm_type = match_type
     else:
         norm_type = 'Friendly'
+    norm_bf = normalize_bowling_format(bowling_format, norm_type)
     norm_addr = (venue_address or '').strip()[:300] if norm_venue == 'Away' else ''
     norm_notes = (notes or '').strip()[:500]
 
@@ -1802,9 +1855,9 @@ def sync_confirmed_slot_to_fixtures(conn, slot_date: str, opponent: str, venue: 
         if existing_row:
             cursor.execute('''
                 UPDATE fixtures
-                SET fixture_date = ?, opponent = ?, venue = ?, match_type = ?, start_time = ?, format_rinks = ?, calendar_date = ?, venue_address = ?, notes = ?
+                SET fixture_date = ?, opponent = ?, venue = ?, match_type = ?, start_time = ?, format_rinks = ?, bowling_format = ?, calendar_date = ?, venue_address = ?, notes = ?
                 WHERE id = ?
-            ''', (slot_date, opponent, norm_venue, norm_type, start_time, format_rinks, slot_date, norm_addr, norm_notes, existing_fixture_id))
+            ''', (slot_date, opponent, norm_venue, norm_type, start_time, format_rinks, norm_bf, slot_date, norm_addr, norm_notes, existing_fixture_id))
             return existing_fixture_id
 
     # Check if an identical active fixture already exists
@@ -1816,14 +1869,14 @@ def sync_confirmed_slot_to_fixtures(conn, slot_date: str, opponent: str, venue: 
         fid = matched_fix['id']
         cursor.execute('''
             UPDATE fixtures
-            SET opponent = ?, venue = ?, match_type = ?, start_time = ?, format_rinks = ?, calendar_date = ?, venue_address = ?, notes = ?
+            SET opponent = ?, venue = ?, match_type = ?, start_time = ?, format_rinks = ?, bowling_format = ?, calendar_date = ?, venue_address = ?, notes = ?
             WHERE id = ?
-        ''', (opponent, norm_venue, norm_type, start_time, format_rinks, slot_date, norm_addr, norm_notes, fid))
+        ''', (opponent, norm_venue, norm_type, start_time, format_rinks, norm_bf, slot_date, norm_addr, norm_notes, fid))
     else:
         cursor.execute('''
-            INSERT INTO fixtures (fixture_date, opponent, venue, match_type, start_time, format_rinks, calendar_date, venue_address, notes)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ''', (slot_date, opponent, norm_venue, norm_type, start_time, format_rinks, slot_date, norm_addr, norm_notes))
+            INSERT INTO fixtures (fixture_date, opponent, venue, match_type, start_time, format_rinks, bowling_format, calendar_date, venue_address, notes)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ''', (slot_date, opponent, norm_venue, norm_type, start_time, format_rinks, norm_bf, slot_date, norm_addr, norm_notes))
         fid = cursor.lastrowid
 
     cursor.execute('UPDATE calendar_slots SET fixture_id = ? WHERE slot_date = ?', (fid, slot_date))
@@ -1879,6 +1932,7 @@ def get_calendar_2027_data(conn, month_filter: str, dow_filter: str, state_filte
             r.preferred_venue AS req_venue,
             r.venue_address AS req_address,
             r.format_rinks AS req_format,
+            r.bowling_format AS req_bowling_format,
             r.proposed_time AS req_time,
             r.notes AS req_notes,
             r.created_at AS req_created_at,
@@ -1919,6 +1973,9 @@ def get_calendar_2027_data(conn, month_filter: str, dow_filter: str, state_filte
         s['weekday_idx'] = dt.weekday()
         s['pretty_date'] = format_pretty_date(s['slot_date'])
         s['short_date'] = format_short_date(s['slot_date'])
+        s['bowling_format'] = normalize_bowling_format(s.get('bowling_format', ''), s.get('match_type', ''))
+        req_comp = s.get('req_format') or ''
+        s['req_bowling_format'] = normalize_bowling_format(s.get('req_bowling_format', ''), req_comp)
         vis_flag = int(s['is_visible']) if s.get('is_visible') is not None else 1
         s['is_visible'] = vis_flag
         s['is_default_non_match'] = (
@@ -2078,6 +2135,7 @@ def get_calendar_2027_data(conn, month_filter: str, dow_filter: str, state_filte
         for rr in req_rows:
             rd = dict(rr)
             rd['pretty_date'] = format_pretty_date(rd['slot_date'])
+            rd['bowling_format'] = normalize_bowling_format(rd.get('bowling_format', ''), rd.get('format_rinks', ''))
             if rd.get('preferred_venue') == 'Away':
                 resolved_req_addr = resolve_away_address(rd.get('venue_address', ''), rd.get('visiting_club', ''), addr_map, prefer_directory=True)
                 rd['display_address'] = resolved_req_addr
@@ -2392,6 +2450,10 @@ def index():
         upcoming_fixtures_home=upcoming_fixtures_home,
         fixture_detail=None,
         h2h_history=None,
+        opponent_fixtures=[],
+        fixture_confirm_payload=None,
+        bowling_formats=BOWLING_FORMATS,
+        default_bowling_format=DEFAULT_BOWLING_FORMAT,
         fixture_counts=fixture_counts,
         season_counts=season_counts,
         stats=stats,
@@ -2449,6 +2511,8 @@ def fixture_detail_view(fixture_id):
     season_start, season_end = get_season_bounds(active_year)
     month_names_map = get_month_names(active_year)
     h2h = get_head_to_head_history(conn, detail['opponent'], exclude_match_id=detail.get('match_id'))
+    is_club_event = detail.get('match_type') in ('Club', 'Club Event')
+    opponent_fixtures = [] if is_club_event else get_opponent_season_fixtures(conn, detail['opponent'])
     stats = get_season_stats(conn)
     sec_mode = is_secretary()
     cal_guest = is_calendar_guest(conn)
@@ -2457,9 +2521,54 @@ def fixture_detail_view(fixture_id):
     cal_data = get_calendar_2027_data(conn, 'all', 'target', 'all', sec_mode, season_year=active_year) if can_cal else empty_calendar_data()
     calendar_invite_url = ''
     calendar_invite_source = 'db'
+    fixture_confirm_payload = None
     if sec_mode:
         tok, calendar_invite_source = get_calendar_share_token(conn)
         calendar_invite_url = build_calendar_invite_url(tok)
+        if not is_club_event:
+            sec_row = find_club_secretary_row(conn, detail['opponent'])
+            sec_info = {
+                'club_name': (sec_row['club_name'] or detail['opponent']).strip() if sec_row else detail['opponent'],
+                'contact_name': (sec_row['contact_name'] or '').strip() if sec_row else '',
+                'contact_email': (sec_row['contact_email'] or '').strip() if sec_row else '',
+                'contact_phone': (sec_row['contact_phone'] or '').strip() if sec_row else '',
+                'address': (sec_row['address'] or '').strip() if sec_row else '',
+            }
+            confirm_list = []
+            for sf in opponent_fixtures:
+                confirm_list.append({
+                    'fixture_id': sf['fixture_id'],
+                    'fixture_date': sf['fixture_date'],
+                    'pretty_date': sf['pretty_date'],
+                    'start_time': sf.get('start_time', '') or '',
+                    'venue': sf.get('venue', 'Home'),
+                    'venue_address': sf.get('venue_address', '') or '',
+                    'match_type': sf.get('match_type', 'Friendly'),
+                    'bowling_format': sf.get('bowling_format', DEFAULT_BOWLING_FORMAT),
+                    'display_notes': sf.get('display_notes', '') or '',
+                    'is_played': bool(sf.get('is_played')),
+                })
+            if not confirm_list:
+                confirm_list.append({
+                    'fixture_id': detail['fixture_id'],
+                    'fixture_date': detail['fixture_date'],
+                    'pretty_date': detail['pretty_date'],
+                    'start_time': detail.get('start_time', '') or '',
+                    'venue': detail.get('venue', 'Home'),
+                    'venue_address': detail.get('venue_address', '') or '',
+                    'match_type': detail.get('match_type', 'Friendly'),
+                    'bowling_format': detail.get('bowling_format', DEFAULT_BOWLING_FORMAT),
+                    'display_notes': detail.get('display_notes', '') or '',
+                    'is_played': bool(detail.get('is_played')),
+                })
+            fixture_confirm_payload = {
+                'opponent': detail['opponent'],
+                'active_year': active_year,
+                'home_address': HOME_GROUND_ADDRESS,
+                'default_notes': DEFAULT_FIXTURE_NOTES,
+                'secretary': sec_info,
+                'fixtures': confirm_list,
+            }
     known_clubs = get_known_club_names(conn)
     club_addresses_map = get_club_addresses_map(conn)
     club_secretaries_map = build_club_secretaries_map(conn) if can_cal else {}
@@ -2488,6 +2597,10 @@ def fixture_detail_view(fixture_id):
         upcoming_fixtures_home=[],
         fixture_detail=detail,
         h2h_history=h2h,
+        opponent_fixtures=opponent_fixtures,
+        fixture_confirm_payload=fixture_confirm_payload,
+        bowling_formats=BOWLING_FORMATS,
+        default_bowling_format=DEFAULT_BOWLING_FORMAT,
         fixture_counts={'total': active_fixtures_count, 'upcoming': 0, 'played': 0},
         season_counts={'total': 0, 'played': 0, 'ncl_total': 0, 'ncl_played': 0, 'ncl_remaining': 0},
         stats=stats,
@@ -2547,6 +2660,7 @@ def edit_fixture(fixture_id):
         match_type = 'Club Event'
     elif match_type not in ('NCL', 'Friendly'):
         match_type = 'NCL'
+    bowling_format = normalize_bowling_format(request.form.get('bowling_format', DEFAULT_BOWLING_FORMAT), match_type)
     start_time = request.form.get('start_time', '').strip()[:30]
     venue_address = request.form.get('venue_address', '').strip()[:300] if venue == 'Away' else ''
     notes = request.form.get('notes', '').strip()[:500]
@@ -2585,6 +2699,7 @@ def edit_fixture(fixture_id):
                         venue_address = '',
                         match_type = 'Club Event',
                         format_rinks = '',
+                        bowling_format = '',
                         start_time = ?,
                         event_title = ?,
                         public_notes = ?,
@@ -2602,21 +2717,22 @@ def edit_fixture(fixture_id):
                         venue_address = ?,
                         match_type = ?,
                         format_rinks = '',
+                        bowling_format = ?,
                         start_time = ?,
                         event_title = '',
                         public_notes = ?,
                         fixture_id = ?,
                         updated_at = CURRENT_TIMESTAMP
                     WHERE slot_date = ?
-                ''', (opponent, venue, venue_address, match_type, start_time, notes, fixture_id, fixture_date))
+                ''', (opponent, venue, venue_address, match_type, bowling_format, start_time, notes, fixture_id, fixture_date))
     except ValueError:
         pass
 
     cursor.execute('''
         UPDATE fixtures
-        SET fixture_date = ?, opponent = ?, venue = ?, match_type = ?, start_time = ?, format_rinks = '', calendar_date = ?, venue_address = ?, notes = ?
+        SET fixture_date = ?, opponent = ?, venue = ?, match_type = ?, bowling_format = ?, start_time = ?, format_rinks = '', calendar_date = ?, venue_address = ?, notes = ?
         WHERE id = ?
-    ''', (fixture_date, opponent, venue, match_type, start_time, new_cal_date, venue_address, notes, fixture_id))
+    ''', (fixture_date, opponent, venue, match_type, bowling_format, start_time, new_cal_date, venue_address, notes, fixture_id))
 
     conn.commit()
     conn.close()
@@ -3345,6 +3461,7 @@ def submit_fixture_request():
         competition = 'Club Event'
     elif competition not in ('NCL', 'Friendly'):
         competition = 'NCL'
+    bowling_format = normalize_bowling_format(request.form.get('bowling_format', DEFAULT_BOWLING_FORMAT), competition)
 
     if not proposed_time:
         # Saturday (5) / Sunday (6) default 14:00; weekdays default 18:30
@@ -3407,12 +3524,12 @@ def submit_fixture_request():
         cursor.execute('''
             INSERT INTO fixture_requests (
                 slot_date, visiting_club, contact_name, contact_email, contact_phone,
-                preferred_venue, venue_address, format_rinks, proposed_time, notes, status
+                preferred_venue, venue_address, format_rinks, bowling_format, proposed_time, notes, status
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending')
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending')
         ''', (
             slot_date, visiting_club, contact_name, contact_email, contact_phone,
-            preferred_venue, venue_address, competition, proposed_time, notes
+            preferred_venue, venue_address, competition, bowling_format, proposed_time, notes
         ))
         req_id = cursor.lastrowid
 
@@ -3481,6 +3598,7 @@ def update_calendar_slot():
         match_type = 'Club Event'
     elif match_type not in ('NCL', 'Friendly'):
         match_type = 'Friendly'
+    bowling_format = normalize_bowling_format(request.form.get('bowling_format', DEFAULT_BOWLING_FORMAT), match_type)
 
     start_time = request.form.get('start_time', '').strip()[:30]
     event_title = request.form.get('event_title', '').strip()[:120]
@@ -3492,6 +3610,7 @@ def update_calendar_slot():
     if state == 'Confirmed' and match_type == 'Club Event':
         state = 'Club Event'
         event_title = opponent or event_title or 'Club Event'
+        bowling_format = ''
 
     cursor = conn.cursor()
 
@@ -3512,13 +3631,14 @@ def update_calendar_slot():
                     venue = '',
                     venue_address = '',
                     format_rinks = '',
+                    bowling_format = ?,
                     start_time = '',
                     event_title = '',
                     public_notes = '',
                     active_request_id = NULL,
                     updated_at = CURRENT_TIMESTAMP
                 WHERE slot_date = ?
-            ''', (slot_date,))
+            ''', (DEFAULT_BOWLING_FORMAT, slot_date))
             conn.commit()
             conn.close()
             flash(f'{format_pretty_date(slot_date)} hidden from the default calendar view.', 'success')
@@ -3541,6 +3661,7 @@ def update_calendar_slot():
                 venue_address = '',
                 match_type = 'Friendly',
                 format_rinks = '',
+                bowling_format = ?,
                 start_time = '',
                 event_title = '',
                 public_notes = '',
@@ -3548,7 +3669,7 @@ def update_calendar_slot():
                 active_request_id = NULL,
                 updated_at = CURRENT_TIMESTAMP
             WHERE slot_date = ?
-        ''', (slot_date,))
+        ''', (DEFAULT_BOWLING_FORMAT, slot_date))
         conn.commit()
         conn.close()
         flash(f'Booking on {format_pretty_date(slot_date)} deleted and slot reopened as Available.', 'success')
@@ -3576,6 +3697,7 @@ def update_calendar_slot():
                 venue_address = ?,
                 match_type = ?,
                 format_rinks = '',
+                bowling_format = ?,
                 start_time = ?,
                 event_title = '',
                 public_notes = ?,
@@ -3585,9 +3707,9 @@ def update_calendar_slot():
             WHERE slot_date = ?
         ''', (
             venue_preference, opponent, eff_venue, eff_addr, match_type,
-            start_time, public_notes, internal_notes, slot_date
+            bowling_format, start_time, public_notes, internal_notes, slot_date
         ))
-        sync_confirmed_slot_to_fixtures(conn, slot_date, opponent, eff_venue, match_type, start_time, '', eff_addr, notes=public_notes)
+        sync_confirmed_slot_to_fixtures(conn, slot_date, opponent, eff_venue, match_type, start_time, '', eff_addr, notes=public_notes, bowling_format=bowling_format)
     elif state == 'Available':
         unlink_unplayed_fixture_for_slot(conn, slot_date)
         cursor.execute('''
@@ -3599,6 +3721,7 @@ def update_calendar_slot():
                 venue = '',
                 venue_address = '',
                 format_rinks = '',
+                bowling_format = ?,
                 start_time = '',
                 event_title = '',
                 public_notes = ?,
@@ -3606,7 +3729,7 @@ def update_calendar_slot():
                 active_request_id = NULL,
                 updated_at = CURRENT_TIMESTAMP
             WHERE slot_date = ?
-        ''', (venue_preference, public_notes, internal_notes, slot_date))
+        ''', (venue_preference, DEFAULT_BOWLING_FORMAT, public_notes, internal_notes, slot_date))
     elif state == 'Club Event':
         clean_title = event_title or 'Club Event'
         cursor.execute('''
@@ -3619,6 +3742,7 @@ def update_calendar_slot():
                 venue_address = '',
                 match_type = 'Club Event',
                 format_rinks = '',
+                bowling_format = '',
                 start_time = ?,
                 event_title = ?,
                 public_notes = ?,
@@ -3627,7 +3751,7 @@ def update_calendar_slot():
                 updated_at = CURRENT_TIMESTAMP
             WHERE slot_date = ?
         ''', (venue_preference, start_time, clean_title, public_notes, internal_notes, slot_date))
-        sync_confirmed_slot_to_fixtures(conn, slot_date, clean_title, 'Home', 'Club Event', start_time, '', '', notes=public_notes)
+        sync_confirmed_slot_to_fixtures(conn, slot_date, clean_title, 'Home', 'Club Event', start_time, '', '', notes=public_notes, bowling_format='')
     elif state == 'Blocked':
         unlink_unplayed_fixture_for_slot(conn, slot_date)
         cursor.execute('''
@@ -3639,6 +3763,7 @@ def update_calendar_slot():
                 venue = '',
                 venue_address = '',
                 format_rinks = '',
+                bowling_format = '',
                 start_time = ?,
                 event_title = ?,
                 public_notes = ?,
@@ -3660,6 +3785,7 @@ def update_calendar_slot():
                 venue_address = ?,
                 match_type = ?,
                 format_rinks = '',
+                bowling_format = ?,
                 start_time = ?,
                 public_notes = ?,
                 internal_notes = ?,
@@ -3667,7 +3793,7 @@ def update_calendar_slot():
             WHERE slot_date = ?
         ''', (
             venue_preference, opponent, venue, eff_addr, match_type,
-            start_time, public_notes, internal_notes, slot_date
+            bowling_format, start_time, public_notes, internal_notes, slot_date
         ))
 
     conn.commit()
@@ -3768,6 +3894,8 @@ def approve_fixture_request(req_id):
     if venue not in ('Home', 'Away'):
         venue = req['preferred_venue'] if req['preferred_venue'] in ('Home', 'Away') else 'Home'
     match_type = infer_match_type(req['format_rinks'] or '', request.form.get('match_type', '').strip())
+    req_bf = (req['bowling_format'] if 'bowling_format' in req.keys() else '') or DEFAULT_BOWLING_FORMAT
+    bowling_format = normalize_bowling_format(request.form.get('bowling_format', '').strip() or req_bf, match_type)
     start_time = request.form.get('start_time', '').strip()[:30] or req['proposed_time']
     raw_addr = request.form.get('venue_address', '').strip()[:300] or (req['venue_address'] if 'venue_address' in req.keys() else '') or ''
     venue_address = raw_addr if venue == 'Away' else ''
@@ -3804,6 +3932,7 @@ def approve_fixture_request(req_id):
                 venue_address = '',
                 match_type = 'Club Event',
                 format_rinks = '',
+                bowling_format = '',
                 start_time = ?,
                 event_title = ?,
                 public_notes = ?,
@@ -3813,7 +3942,7 @@ def approve_fixture_request(req_id):
             WHERE slot_date = ?
         ''', (venue, start_time, opponent, public_notes, combined_internal, slot_date))
 
-        sync_confirmed_slot_to_fixtures(conn, slot_date, opponent, venue, 'Club Event', start_time, '', '', notes=public_notes)
+        sync_confirmed_slot_to_fixtures(conn, slot_date, opponent, venue, 'Club Event', start_time, '', '', notes=public_notes, bowling_format='')
     else:
         if venue == 'Away':
             if venue_address:
@@ -3829,6 +3958,7 @@ def approve_fixture_request(req_id):
                 venue_address = ?,
                 match_type = ?,
                 format_rinks = '',
+                bowling_format = ?,
                 start_time = ?,
                 event_title = '',
                 public_notes = ?,
@@ -3836,9 +3966,9 @@ def approve_fixture_request(req_id):
                 active_request_id = NULL,
                 updated_at = CURRENT_TIMESTAMP
             WHERE slot_date = ?
-        ''', (opponent, venue, venue_address, match_type, start_time, public_notes, combined_internal, slot_date))
+        ''', (opponent, venue, venue_address, match_type, bowling_format, start_time, public_notes, combined_internal, slot_date))
 
-        sync_confirmed_slot_to_fixtures(conn, slot_date, opponent, venue, match_type, start_time, '', venue_address, notes=public_notes)
+        sync_confirmed_slot_to_fixtures(conn, slot_date, opponent, venue, match_type, start_time, '', venue_address, notes=public_notes, bowling_format=bowling_format)
 
         if request.form.get('save_secretary') == '1':
             upsert_club_secretary(
@@ -4343,6 +4473,7 @@ def add_single_fixture():
         match_type = 'Club Event'
     elif match_type not in ('NCL', 'Friendly'):
         match_type = 'NCL'
+    bowling_format = normalize_bowling_format(request.form.get('bowling_format', DEFAULT_BOWLING_FORMAT), match_type)
     start_time = request.form.get('start_time', '').strip()[:30]
     venue_address = request.form.get('venue_address', '').strip()[:300] if venue == 'Away' else ''
     notes = request.form.get('notes', '').strip()[:500]
@@ -4363,9 +4494,9 @@ def add_single_fixture():
 
     cursor = conn.cursor()
     cursor.execute('''
-        INSERT INTO fixtures (fixture_date, opponent, venue, match_type, start_time, venue_address, notes)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-    ''', (fixture_date, opponent, venue, match_type, start_time, venue_address, notes))
+        INSERT INTO fixtures (fixture_date, opponent, venue, match_type, bowling_format, start_time, venue_address, notes)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    ''', (fixture_date, opponent, venue, match_type, bowling_format, start_time, venue_address, notes))
     new_fid = cursor.lastrowid
 
     try:
@@ -4380,6 +4511,7 @@ def add_single_fixture():
                         venue = ?,
                         venue_address = '',
                         match_type = 'Club Event',
+                        bowling_format = '',
                         start_time = ?,
                         event_title = ?,
                         public_notes = ?,
@@ -4396,13 +4528,14 @@ def add_single_fixture():
                         venue = ?,
                         venue_address = ?,
                         match_type = ?,
+                        bowling_format = ?,
                         start_time = ?,
                         event_title = '',
                         public_notes = ?,
                         fixture_id = ?,
                         updated_at = CURRENT_TIMESTAMP
                     WHERE slot_date = ?
-                ''', (opponent, venue, venue_address, match_type, start_time, notes, new_fid, fixture_date))
+                ''', (opponent, venue, venue_address, match_type, bowling_format, start_time, notes, new_fid, fixture_date))
             cursor.execute('UPDATE fixtures SET calendar_date = ? WHERE id = ?', (fixture_date, new_fid))
     except ValueError:
         pass
@@ -7233,7 +7366,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                             {{ req.visiting_club }} &mdash; <span style="color:var(--primary);">{{ req.pretty_date }}</span>{% if req.proposed_time %} <span style="color:#92400e;">&bull; 🕒 {{ req.proposed_time }}</span>{% endif %}
                         </div>
                         <div style="font-size:0.8rem; color:var(--muted);">
-                            Submitted: {{ req.created_at }} &bull; Venue: <strong>{{ req.preferred_venue }}</strong>
+                            Submitted: {{ req.created_at }} &bull; Venue: <strong>{{ req.preferred_venue }}</strong>{% if req.bowling_format %} &bull; Format: <strong>{{ req.bowling_format }}</strong>{% endif %}
                         </div>
                     </div>
                     <div style="display:flex; gap:8px; flex-wrap:wrap;">
@@ -7248,6 +7381,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                             data-venue="{{ req.preferred_venue }}"
                             data-address="{{ req.display_address }}"
                             data-format="{{ req.format_rinks }}"
+                            data-bowling-format="{{ req.bowling_format }}"
                             data-time="{{ req.proposed_time }}"
                             data-notes="{{ req.notes }}"
                             onclick="openApproveModal(this)">
@@ -7361,13 +7495,14 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                                             {% elif s.state == 'Pending Request' %}
                                                 {% set pend_time = s.req_time or s.start_time %}
                                                 <span><strong>{{ s.pretty_date }}</strong>{% if pend_time %} &bull; <strong>{{ pend_time }}</strong>{% endif %}</span>
-                                                {% if is_secretary and (s.req_contact or s.req_venue or s.req_format) %}
-                                                    <span>&bull; {% if s.req_contact %}{{ s.req_contact }} {% endif %}({{ s.req_venue or 'Home' }}{% if s.req_format %} &bull; {{ s.req_format }}{% endif %})</span>
+                                                {% if is_secretary and (s.req_contact or s.req_venue or s.req_format or s.req_bowling_format) %}
+                                                    <span>&bull; {% if s.req_contact %}{{ s.req_contact }} {% endif %}({{ s.req_venue or 'Home' }}{% if s.req_format %} &bull; {{ s.req_format }}{% endif %}{% if s.req_bowling_format %} &bull; {{ s.req_bowling_format }}{% endif %})</span>
                                                 {% endif %}
                                                 {% if s.public_notes %}<span>&bull; {{ s.public_notes }}</span>{% endif %}
                                             {% elif s.state == 'Confirmed' %}
                                                 <span><strong>{{ s.pretty_date }}</strong></span>
                                                 {% if s.start_time %}<span>&bull; {{ s.start_time }}</span>{% endif %}
+                                                {% if s.bowling_format %}<span>&bull; 🎳 {{ s.bowling_format }}</span>{% endif %}
                                                 {% if s.public_notes %}<span>&bull; {{ s.public_notes }}</span>{% endif %}
                                             {% else %}
                                                 <span><strong>{{ s.pretty_date }}</strong></span>
@@ -7416,6 +7551,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                                                 data-venue="{{ s.req_venue }}"
                                                 data-address="{{ s.display_address }}"
                                                 data-format="{{ s.req_format }}"
+                                                data-bowling-format="{{ s.req_bowling_format }}"
                                                 data-time="{{ s.req_time }}"
                                                 data-notes="{{ s.req_notes }}"
                                                 onclick="openApproveModal(this)">
@@ -7434,6 +7570,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                                                 data-venue="{{ s.venue }}"
                                                 data-address="{{ s.display_address or s.venue_address }}"
                                                 data-match-type="{{ s.match_type }}"
+                                                data-bowling-format="{{ s.bowling_format }}"
                                                 data-time="{{ s.start_time }}"
                                                 data-event-title="{{ s.event_title }}"
                                                 data-public-notes="{{ s.public_notes }}"
@@ -7490,6 +7627,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                                             data-venue="{{ s.venue }}"
                                             data-address="{{ s.display_address or s.venue_address }}"
                                             data-match-type="{{ s.match_type }}"
+                                            data-bowling-format="{{ s.bowling_format }}"
                                             data-time="{{ s.start_time }}"
                                             data-event-title="{{ s.event_title }}"
                                             data-public-notes="{{ s.public_notes }}"
@@ -7780,10 +7918,18 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                         <label for="fixSingleTime">Start Time (Optional)</label>
                         <input type="time" id="fixSingleTime" name="start_time">
                     </div>
-                    <div id="fixSingleAddrWrap" style="display:none;">
-                        <label for="fixSingleAddr">Away Ground Address (Optional)</label>
-                        <input type="text" id="fixSingleAddr" name="venue_address" placeholder="Club address or postcode" maxlength="300" oninput="this.dataset.autofilled='0'">
+                    <div id="fixSingleBowlingFormatWrap">
+                        <label for="fixSingleBowlingFormat">Bowling Format</label>
+                        <select id="fixSingleBowlingFormat" name="bowling_format">
+                            {% for bf in bowling_formats %}
+                            <option value="{{ bf }}" {% if bf == default_bowling_format %}selected{% endif %}>{{ bf }}</option>
+                            {% endfor %}
+                        </select>
                     </div>
+                </div>
+                <div id="fixSingleAddrWrap" style="display:none;">
+                    <label for="fixSingleAddr">Away Ground Address (Optional)</label>
+                    <input type="text" id="fixSingleAddr" name="venue_address" placeholder="Club address or postcode" maxlength="300" oninput="this.dataset.autofilled='0'">
                 </div>
 
                 <label for="fixSingleNotes">Notes</label>
@@ -7865,6 +8011,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                                 {% endif %}
                             </span>
                             {% if f.start_time %}<span>&bull; 🕒 {{ f.start_time }}</span>{% endif %}
+                            {% if f.match_type != 'Club Event' and f.bowling_format %}<span>&bull; 🎳 {{ f.bowling_format }}</span>{% endif %}
                         </div>
                         <div class="fixture-opp">
                             <a href="/fixture/{{ f.fixture_id }}" class="fixture-title-link">{{ f.opponent }}</a>
@@ -7973,6 +8120,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                     {% endif %}
                 </div>
             </div>
+            {% if fixture_detail.match_type != 'Club Event' %}
+            <div class="detail-info-item">
+                <div class="detail-info-label">Bowling Format</div>
+                <div class="detail-info-value">🎳 {{ fixture_detail.bowling_format or default_bowling_format }}</div>
+            </div>
+            {% endif %}
         </div>
 
         {% if fixture_detail.venue == 'Away' %}
@@ -8088,9 +8241,19 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                     </div>
                 </div>
 
-                <div>
-                    <label for="detailEditTime">Start Time</label>
-                    <input type="time" id="detailEditTime" name="start_time" value="{{ fixture_detail.start_time }}">
+                <div class="form-grid-2">
+                    <div>
+                        <label for="detailEditTime">Start Time</label>
+                        <input type="time" id="detailEditTime" name="start_time" value="{{ fixture_detail.start_time }}">
+                    </div>
+                    <div id="detailEditBowlingFormatWrap" {% if fixture_detail.match_type == 'Club Event' %}style="display:none;"{% endif %}>
+                        <label for="detailEditBowlingFormat">Bowling Format</label>
+                        <select id="detailEditBowlingFormat" name="bowling_format">
+                            {% for bf in bowling_formats %}
+                            <option value="{{ bf }}" {% if (fixture_detail.bowling_format or default_bowling_format) == bf %}selected{% endif %}>{{ bf }}</option>
+                            {% endfor %}
+                        </select>
+                    </div>
                 </div>
 
                 <div id="detailEditAddrWrap" {% if fixture_detail.venue != 'Away' %}style="display:none;"{% endif %}>
@@ -8157,6 +8320,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             {% endif %}
 
             {% if is_secretary %}
+            {% if fixture_detail.match_type != 'Club Event' %}
+            <button type="button" class="btn-action btn-primary" onclick="openFixtureConfirmationEmail()">
+                ✉️ Send Confirmation
+            </button>
+            {% endif %}
             <button type="button" class="btn-action btn-secondary" onclick="toggleDetailEditForm()">
                 ✏️ Edit Fixture
             </button>
@@ -8176,10 +8344,70 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     </div>
 
     {% if fixture_detail.match_type != 'Club Event' %}
-    <!-- Previous Results History Box -->
+    <!-- Scheduled Matches vs Opponent -->
+    <div class="card">
+        <div class="card-header" style="align-items:center;">
+            <div>
+                <h2 class="card-title">Scheduled Matches vs {{ fixture_detail.opponent }} ({{ active_season_year }})</h2>
+                <div style="font-size:0.82rem; color:var(--muted); margin-top:2px;">
+                    {{ opponent_fixtures|length }} {{ active_season_year }} fixture{{ '' if (opponent_fixtures|length) == 1 else 's' }} scheduled against {{ fixture_detail.opponent }}
+                </div>
+            </div>
+            {% if is_secretary %}
+            <button type="button" class="btn-action btn-primary" onclick="openFixtureConfirmationEmail()">
+                ✉️ Send Confirmation
+            </button>
+            {% endif %}
+        </div>
+
+        {% if opponent_fixtures %}
+        <div style="display:flex; flex-direction:column; gap:10px;">
+            {% for sf in opponent_fixtures %}
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; padding:12px 14px; border-radius:10px; border:1px solid {% if sf.fixture_id == fixture_detail.fixture_id %}#86efac{% else %}var(--border){% endif %}; background:{% if sf.fixture_id == fixture_detail.fixture_id %}#f0fdf4{% else %}#f8fafc{% endif %};">
+                <div style="min-width:220px; flex:1;">
+                    <div style="font-weight:700; font-size:0.95rem; color:var(--text); display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                        {% if sf.fixture_id == fixture_detail.fixture_id %}
+                            <span>📅 {{ sf.pretty_date }}</span>
+                            <span style="font-size:0.72rem; font-weight:700; color:#166534; background:#dcfce7; border:1px solid #86efac; padding:2px 7px; border-radius:4px;">Current Fixture</span>
+                        {% else %}
+                            <a href="/fixture/{{ sf.fixture_id }}" style="color:var(--primary); text-decoration:none;">📅 {{ sf.pretty_date }} &rarr;</a>
+                        {% endif %}
+                    </div>
+                    <div style="font-size:0.83rem; color:#475569; margin-top:4px; display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+                        <span>🕒 {{ sf.start_time or 'TBC' }}</span>
+                        <span>&bull;</span>
+                        <span>{% if sf.venue == 'Home' %}🏠 At Home{% else %}🚌 Away{% if sf.venue_address %} ({{ sf.venue_address }}){% endif %}{% endif %}</span>
+                        <span>&bull;</span>
+                        <span>{% if sf.match_type == 'NCL' %}🏆 NCL League{% else %}🤝 Friendly{% endif %}</span>
+                        {% if sf.bowling_format %}
+                        <span>&bull;</span>
+                        <span>🎳 {{ sf.bowling_format }}</span>
+                        {% endif %}
+                    </div>
+                </div>
+                <div>
+                    {% if sf.is_played %}
+                        <span class="outcome-badge {{ sf.result_class }}">
+                            {{ sf.result }} &bull; {{ sf.hp_disp }} - {{ sf.ap_disp }}
+                        </span>
+                    {% else %}
+                        <span class="outcome-badge outcome-scheduled">⏳ Scheduled</span>
+                    {% endif %}
+                </div>
+            </div>
+            {% endfor %}
+        </div>
+        {% else %}
+        <div style="font-size:0.88rem; color:var(--muted); padding:8px 0;">
+            No scheduled matches recorded for {{ fixture_detail.opponent }} in {{ active_season_year }}.
+        </div>
+        {% endif %}
+    </div>
+
+    <!-- Results History Box -->
     <div class="card">
         <div class="card-header">
-            <h2 class="card-title">Previous Results vs {{ fixture_detail.opponent }}</h2>
+            <h2 class="card-title">Results History vs {{ fixture_detail.opponent }}</h2>
             <button type="button" class="upload-toggle-btn" onclick="toggleOldResultsBox()">
                 📥 Load Old Results
             </button>
@@ -9390,8 +9618,20 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                     </div>
                 </div>
 
-                <label for="reqTime">Proposed Start Time</label>
-                <input type="time" id="reqTime" name="proposed_time" value="18:30">
+                <div class="form-row-2">
+                    <div>
+                        <label for="reqTime">Proposed Start Time</label>
+                        <input type="time" id="reqTime" name="proposed_time" value="18:30">
+                    </div>
+                    <div id="reqBowlingFormatWrap">
+                        <label for="reqBowlingFormat">Bowling Format</label>
+                        <select id="reqBowlingFormat" name="bowling_format">
+                            {% for bf in bowling_formats %}
+                            <option value="{{ bf }}" {% if bf == default_bowling_format %}selected{% endif %}>{{ bf }}</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+                </div>
 
                 <label for="reqNotes">Notes</label>
                 <textarea id="reqNotes" name="notes" rows="3" maxlength="800">{{ default_fixture_notes }}</textarea>
@@ -9573,7 +9813,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     <div class="modal-box" style="max-width:600px;">
         <div class="modal-header">
             <div>
-                <h3 style="margin:0;">✉️ Draft Fixture Email</h3>
+                <h3 id="draftEmailModalTitle" style="margin:0;">✉️ Draft Fixture Email</h3>
                 <div id="draftEmailSubtitle" style="font-size:0.78rem; opacity:0.88; margin-top:2px;"></div>
             </div>
             <button type="button" class="modal-close" onclick="closeModal('draftEmailModal')">&times;</button>
@@ -9676,13 +9916,23 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                         <label for="editAddress">Away Ground Address (Links to Google Maps)</label>
                         <input type="text" id="editAddress" name="venue_address" placeholder="Club address or postcode" maxlength="300" oninput="this.dataset.autofilled='0'">
                     </div>
-                    <div>
-                        <label for="editMatchType">Competition Type</label>
-                        <select id="editMatchType" name="match_type" onchange="updateEditModalVisibility()">
-                            <option value="Friendly">🤝 Friendly</option>
-                            <option value="NCL">🏆 NCL League</option>
-                            <option value="Club Event">🏅 Club Event</option>
-                        </select>
+                    <div class="form-row-2">
+                        <div>
+                            <label for="editMatchType">Competition Type</label>
+                            <select id="editMatchType" name="match_type" onchange="updateEditModalVisibility()">
+                                <option value="Friendly">🤝 Friendly</option>
+                                <option value="NCL">🏆 NCL League</option>
+                                <option value="Club Event">🏅 Club Event</option>
+                            </select>
+                        </div>
+                        <div id="editBowlingFormatWrap">
+                            <label for="editBowlingFormat">Bowling Format</label>
+                            <select id="editBowlingFormat" name="bowling_format">
+                                {% for bf in bowling_formats %}
+                                <option value="{{ bf }}" {% if bf == default_bowling_format %}selected{% endif %}>{{ bf }}</option>
+                                {% endfor %}
+                            </select>
+                        </div>
                     </div>
                     <div id="editSecRefHint" class="autofill-hint" style="margin-top:0;"></div>
                 </div>
@@ -9764,13 +10014,23 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                     <input type="text" id="appAddress" name="venue_address" placeholder="Club address or postcode" maxlength="300">
                 </div>
 
-                <div>
-                    <label for="appMatchType">Competition Type</label>
-                    <select id="appMatchType" name="match_type">
-                        <option value="Friendly">🤝 Friendly</option>
-                        <option value="NCL">🏆 NCL League</option>
-                        <option value="Club Event">🏅 Club Event</option>
-                    </select>
+                <div class="form-row-2">
+                    <div>
+                        <label for="appMatchType">Competition Type</label>
+                        <select id="appMatchType" name="match_type" onchange="toggleApproveMatchType()">
+                            <option value="Friendly">🤝 Friendly</option>
+                            <option value="NCL">🏆 NCL League</option>
+                            <option value="Club Event">🏅 Club Event</option>
+                        </select>
+                    </div>
+                    <div id="appBowlingFormatWrap">
+                        <label for="appBowlingFormat">Bowling Format</label>
+                        <select id="appBowlingFormat" name="bowling_format">
+                            {% for bf in bowling_formats %}
+                            <option value="{{ bf }}" {% if bf == default_bowling_format %}selected{% endif %}>{{ bf }}</option>
+                            {% endfor %}
+                        </select>
+                    </div>
                 </div>
 
                 <div class="form-row-2">
@@ -9869,12 +10129,16 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 {% if can_access_calendar %}
 <script type="application/json" id="clubSecretariesData">{{ club_secretaries_map | tojson }}</script>
 {% endif %}
+{% if is_secretary and fixture_confirm_payload %}
+<script type="application/json" id="fixtureConfirmData">{{ fixture_confirm_payload | tojson }}</script>
+{% endif %}
 <script>
     const ACTIVE_SEASON_YEAR = {{ active_season_year|int }};
     const SEASON_START_ISO = {{ season_start_iso|tojson }};
     const SEASON_END_ISO = {{ season_end_iso|tojson }};
     const SEASON_RANGE_LONG = {{ season_range_long|tojson }};
     const DEFAULT_FIXTURE_NOTES = {{ default_fixture_notes|tojson }};
+    const DEFAULT_BOWLING_FORMAT = {{ default_bowling_format|tojson }};
     const CALENDAR_INVITE_URL = {% if is_secretary %}{{ calendar_invite_url|tojson }}{% else %}""{% endif %};
 
     function extractFirstName(fullName) {
@@ -9934,12 +10198,104 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
     function openDraftEmailWithData(clubName, contactName, contactEmail) {
         const draft = buildSecretaryDraftEmail(clubName, contactName, contactEmail);
+        const titleEl = document.getElementById('draftEmailModalTitle');
         const subEl = document.getElementById('draftEmailSubtitle');
         const toEl = document.getElementById('draftEmailTo');
         const subjEl = document.getElementById('draftEmailSubject');
         const bodyEl = document.getElementById('draftEmailBody');
         const fbEl = document.getElementById('draftEmailCopyFeedback');
+        if (titleEl) titleEl.textContent = '✉️ Draft Fixture Email';
         if (subEl) subEl.textContent = (clubName || 'Club') + (contactName ? ' · ' + contactName : '');
+        if (toEl) toEl.value = draft.to;
+        if (subjEl) subjEl.value = draft.subject;
+        if (bodyEl) bodyEl.value = draft.body;
+        if (fbEl) fbEl.textContent = '';
+        syncDraftEmailMailto();
+        openModal('draftEmailModal');
+    }
+
+    function buildFixtureConfirmationEmail(payload) {
+        const sec = (payload && payload.secretary) ? payload.secretary : {};
+        const opponent = (payload && payload.opponent) ? payload.opponent : (sec.club_name || 'your club');
+        const yearStr = String((payload && payload.active_year) ? payload.active_year : ACTIVE_SEASON_YEAR);
+        const homeAddr = (payload && payload.home_address) ? payload.home_address : 'Northwick Bowling Club, Blockley, Moreton-in-Marsh, GL56 9BB';
+        const firstName = extractFirstName(sec.contact_name || '');
+        const allFixtures = (payload && Array.isArray(payload.fixtures)) ? payload.fixtures : [];
+        const upcoming = allFixtures.filter(function(f) { return !f.is_played; });
+        const list = upcoming.length > 0 ? upcoming : allFixtures;
+        const multi = list.length > 1;
+        const subject = 'Northwick (Blockley) BC - ' + yearStr + ' Fixture Confirmation' + (multi ? 's' : '') + ' (' + opponent + ')';
+
+        const lines = [
+            'Dear ' + firstName,
+            '',
+            'Thank you for arranging our ' + yearStr + ' fixture' + (multi ? 's' : '') + ' between Northwick (Blockley) BC and ' + opponent + '. I am writing to confirm the following fixture detail' + (multi ? 's' : '') + ':',
+            ''
+        ];
+
+        const uniqueNotes = [];
+        list.forEach(function(f) {
+            const parts = [];
+            parts.push(f.pretty_date || f.fixture_date || 'Date TBC');
+            parts.push(f.start_time ? ('at ' + f.start_time) : 'Start time TBC');
+            if (f.venue === 'Away') {
+                const awayWhere = (f.venue_address && f.venue_address !== 'At Home') ? ('Away (@ ' + f.venue_address + ')') : ('Away (@ ' + opponent + ')');
+                parts.push(awayWhere);
+            } else {
+                parts.push('Home (' + homeAddr + ')');
+            }
+            if (f.match_type) parts.push(f.match_type === 'NCL' ? 'NCL League' : f.match_type);
+            parts.push(f.bowling_format || DEFAULT_BOWLING_FORMAT);
+            lines.push('- ' + parts.join(' | '));
+            const noteStr = (f.display_notes || '').trim();
+            if (noteStr && uniqueNotes.indexOf(noteStr) === -1) {
+                uniqueNotes.push(noteStr);
+            }
+        });
+
+        if (uniqueNotes.length > 0) {
+            lines.push('');
+            lines.push('Notes: ' + uniqueNotes.join(' / '));
+        }
+
+        lines.push(
+            '',
+            'Please let me know by return of email, or call me on 07799 606079, if any of the above details need adjusting.',
+            '',
+            'I look forward to seeing you during the ' + yearStr + ' season.',
+            '',
+            'Regards',
+            '',
+            'Chris Blewitt',
+            'Fixtures Secretary, Northwick (Blockley) BC'
+        );
+
+        return {
+            to: (sec.contact_email || '').trim(),
+            subject: subject,
+            body: lines.join('\\n'),
+            subtitle: opponent + (sec.contact_name ? (' · ' + sec.contact_name) : '')
+        };
+    }
+
+    function openFixtureConfirmationEmail() {
+        const el = document.getElementById('fixtureConfirmData');
+        if (!el) return;
+        let payload = null;
+        try {
+            payload = JSON.parse(el.textContent || '{}');
+        } catch (e) {
+            return;
+        }
+        const draft = buildFixtureConfirmationEmail(payload);
+        const titleEl = document.getElementById('draftEmailModalTitle');
+        const subEl = document.getElementById('draftEmailSubtitle');
+        const toEl = document.getElementById('draftEmailTo');
+        const subjEl = document.getElementById('draftEmailSubject');
+        const bodyEl = document.getElementById('draftEmailBody');
+        const fbEl = document.getElementById('draftEmailCopyFeedback');
+        if (titleEl) titleEl.textContent = '✉️ Draft Fixture Confirmation Email';
+        if (subEl) subEl.textContent = draft.subtitle;
         if (toEl) toEl.value = draft.to;
         if (subjEl) subjEl.value = draft.subject;
         if (bodyEl) bodyEl.value = draft.body;
@@ -10167,6 +10523,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         const customInp = document.getElementById('reqClubCustom');
         const hintEl = document.getElementById('reqAutoFillHint');
         const secPanel = document.getElementById('reqSecDetailsPanel');
+        const bfWrap = document.getElementById('reqBowlingFormatWrap');
         if (!compSel || !lbl || !clubSel || !customInp) return;
         if (compSel.value === 'Club Event') {
             lbl.textContent = 'Club Event Name *';
@@ -10178,6 +10535,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             customInp.required = true;
             customInp.placeholder = "e.g. President's Day, Club Triples";
             if (secPanel) secPanel.style.display = 'none';
+            if (bfWrap) bfWrap.style.display = 'none';
             renderReqSavedAddressBox('', '');
             if (hintEl) { hintEl.textContent = ''; hintEl.classList.remove('visible'); }
         } else {
@@ -10195,6 +10553,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 customInp.required = false;
             }
             if (secPanel) secPanel.style.display = 'block';
+            if (bfWrap) bfWrap.style.display = 'block';
             autoPopulateSecretary(getReqClubValue());
         }
     }
@@ -10358,6 +10717,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
         const compSel = document.getElementById('reqFormat');
         if (compSel) compSel.value = 'NCL';
+        const reqBfSel = document.getElementById('reqBowlingFormat');
+        if (reqBfSel) reqBfSel.value = DEFAULT_BOWLING_FORMAT;
         toggleReqClubEventMode();
 
         const timeInput = document.getElementById('reqTime');
@@ -10524,6 +10885,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         }
         const normType = (isClubEventState || d.matchType === 'Club' || d.matchType === 'Club Event') ? 'Club Event' : ((d.matchType === 'NCL') ? 'NCL' : 'Friendly');
         document.getElementById('editMatchType').value = normType;
+        const editBfSel = document.getElementById('editBowlingFormat');
+        if (editBfSel) {
+            const initBf = (d.bowlingFormat || '').trim();
+            editBfSel.value = (initBf === '3x Rinks' || initBf === '4x Triples') ? initBf : DEFAULT_BOWLING_FORMAT;
+        }
         const initOpp = isClubEventState ? (d.eventTitle || d.opponent || '') : (d.opponent || '');
         setEditOpponentValue(initOpp, normType === 'Club Event');
         document.getElementById('editTime').value = d.time || '';
@@ -10552,6 +10918,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         const oppSel = document.getElementById('editOpponentSelect');
         const oppCustom = document.getElementById('editOpponentCustom');
         const venueWrap = document.getElementById('editVenueWrap');
+        const bfWrap = document.getElementById('editBowlingFormatWrap');
         if (oppLbl) oppLbl.textContent = isClubEventType ? 'Club Event Title' : 'Opposing Club Name';
         if (oppSel && oppCustom) {
             if (isClubEventType) {
@@ -10569,6 +10936,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             }
         }
         if (venueWrap) venueWrap.style.display = isClubEventType ? 'none' : 'block';
+        if (bfWrap) bfWrap.style.display = (mType === 'Club Event') ? 'none' : 'block';
         if (isClubEventType) {
             const addrWrap = document.getElementById('editAddressWrap');
             if (addrWrap) addrWrap.style.display = 'none';
@@ -10579,6 +10947,13 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         const delBtn = document.getElementById('deleteBookingBtn');
         const hasExistingBooking = modal && modal.dataset.hasBooking === '1';
         if (delBtn) delBtn.style.display = (hasExistingBooking || st !== 'Available') ? 'inline-flex' : 'none';
+    }
+
+    function toggleApproveMatchType() {
+        const mSel = document.getElementById('appMatchType');
+        const bfWrap = document.getElementById('appBowlingFormatWrap');
+        if (!mSel || !bfWrap) return;
+        bfWrap.style.display = (mSel.value === 'Club Event') ? 'none' : 'block';
     }
 
     function openApproveModal(btn) {
@@ -10600,6 +10975,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         const comp = d.format || 'Friendly';
         const compLow = comp.toLowerCase();
         document.getElementById('appMatchType').value = (compLow.indexOf('club') !== -1) ? 'Club Event' : ((compLow.indexOf('ncl') !== -1 || compLow.indexOf('league') !== -1) ? 'NCL' : 'Friendly');
+        const appBfSel = document.getElementById('appBowlingFormat');
+        const reqBf = (d.bowlingFormat || '').trim();
+        if (appBfSel) {
+            appBfSel.value = (reqBf === '3x Rinks' || reqBf === '4x Triples') ? reqBf : DEFAULT_BOWLING_FORMAT;
+        }
+        toggleApproveMatchType();
         document.getElementById('appTime').value = d.time || '14:30';
         document.getElementById('appPublicNotes').value = '';
         document.getElementById('appInternalNotes').value = d.notes || '';
@@ -10608,7 +10989,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         box.textContent = '';
         const lines = [
             'Opposing Club: ' + (d.club || ''),
-            'Requested Venue: ' + (d.venue || 'Home') + ' | Competition: ' + comp + (d.time ? ' | Time: ' + d.time : '')
+            'Requested Venue: ' + (d.venue || 'Home') + ' | Competition: ' + comp + (reqBf ? ' | Format: ' + reqBf : '') + (d.time ? ' | Time: ' + d.time : '')
         ];
         if (d.contact || d.email || d.phone) {
             const cParts = [];
@@ -10801,6 +11182,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         const clubSel = document.getElementById('fixSingleOppSelect');
         const customInp = document.getElementById('fixSingleOppCustom');
         const notesInp = document.getElementById('fixSingleNotes');
+        const bfWrap = document.getElementById('fixSingleBowlingFormatWrap');
         if (!sel || !lbl || !clubSel || !customInp) return;
         if (sel.value === 'Club Event') {
             lbl.textContent = 'Club Event Name *';
@@ -10811,6 +11193,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             customInp.style.display = 'block';
             customInp.required = true;
             customInp.placeholder = "e.g. President's Day, Club Finals";
+            if (bfWrap) bfWrap.style.display = 'none';
             if (notesInp && notesInp.value === DEFAULT_FIXTURE_NOTES) {
                 notesInp.value = '';
             }
@@ -10828,6 +11211,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 customInp.style.display = 'none';
                 customInp.required = false;
             }
+            if (bfWrap) bfWrap.style.display = 'block';
             if (notesInp && !notesInp.value.trim()) {
                 notesInp.value = DEFAULT_FIXTURE_NOTES;
             }
@@ -10873,9 +11257,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         const sel = document.getElementById('detailEditType');
         const lbl = document.getElementById('detailEditOppLabel');
         const opp = document.getElementById('detailEditOpp');
+        const bfWrap = document.getElementById('detailEditBowlingFormatWrap');
         if (!sel || !lbl || !opp) return;
         const isClub = sel.value === 'Club Event';
         lbl.textContent = isClub ? 'Event Name *' : 'Opposing Team *';
+        if (bfWrap) bfWrap.style.display = isClub ? 'none' : 'block';
         if (isClub) {
             opp.removeAttribute('list');
         } else {
