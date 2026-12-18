@@ -94,6 +94,8 @@ HOME_GROUND_ADDRESS = "Northwick Bowling Club, Blockley, Moreton-in-Marsh, GL56 
 DEFAULT_FIXTURE_NOTES = "4 Rinks of Triples Format. Grey trousers/skirt/shorts & club colours top"
 BOWLING_FORMATS = ['4x Triples', '3x Rinks']
 DEFAULT_BOWLING_FORMAT = '4x Triples'
+FIXTURE_STATUSES = ['In Progress', 'Confirmed']
+DEFAULT_FIXTURE_STATUS = 'In Progress'
 SEASON_2027_END = date(2027, 9, 30)
 TARGET_WEEKDAYS = {6, 1, 3}  # Sunday (6), Tuesday (1), Thursday (3)
 DAY_NAMES = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
@@ -598,6 +600,7 @@ def init_db():
             venue TEXT NOT NULL DEFAULT 'Home',
             match_type TEXT NOT NULL DEFAULT 'NCL',
             bowling_format TEXT NOT NULL DEFAULT '4x Triples',
+            fixture_status TEXT NOT NULL DEFAULT 'In Progress',
             match_id INTEGER
         )
     ''')
@@ -733,6 +736,8 @@ def init_db():
         cursor.execute("ALTER TABLE fixtures ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
     if 'bowling_format' not in fixture_cols:
         cursor.execute("ALTER TABLE fixtures ADD COLUMN bowling_format TEXT NOT NULL DEFAULT '4x Triples'")
+    if 'fixture_status' not in fixture_cols:
+        cursor.execute("ALTER TABLE fixtures ADD COLUMN fixture_status TEXT NOT NULL DEFAULT 'In Progress'")
 
     slot_cols = [row[1] for row in cursor.execute('PRAGMA table_info(calendar_slots)').fetchall()]
     if 'venue_address' not in slot_cols:
@@ -1570,6 +1575,14 @@ def normalize_bowling_format(value: str, match_type: str = '') -> str:
     return DEFAULT_BOWLING_FORMAT
 
 
+def normalize_fixture_status(value: str) -> str:
+    """Normalizes fixture status to a supported option ('In Progress' or 'Confirmed')."""
+    val = (value or '').strip()
+    if val in FIXTURE_STATUSES:
+        return val
+    return DEFAULT_FIXTURE_STATUS
+
+
 def get_fixture_detail(conn, fixture_id: int):
     """Fetches a single fixture with linked scorecard, calendar metadata, event notes, and Maps info."""
     row = conn.execute('''
@@ -1582,6 +1595,7 @@ def get_fixture_detail(conn, fixture_id: int):
             f.start_time,
             f.format_rinks,
             f.bowling_format,
+            f.fixture_status,
             f.calendar_date,
             f.venue_address,
             f.notes,
@@ -1613,6 +1627,7 @@ def get_fixture_detail(conn, fixture_id: int):
         d['start_time'] = d['cal_start_time']
     raw_bf = (d.get('bowling_format') or '').strip() or (d.get('cal_bowling_format') or '').strip()
     d['bowling_format'] = normalize_bowling_format(raw_bf, d.get('match_type', ''))
+    d['fixture_status'] = normalize_fixture_status(d.get('fixture_status', ''))
     d['display_notes'] = ((d.get('notes') or '').strip() or (d.get('cal_public_notes') or '').strip())
 
     # Pretty date formatting
@@ -1759,6 +1774,7 @@ def get_fixtures_with_results(conn):
             f.start_time,
             f.format_rinks,
             f.bowling_format,
+            f.fixture_status,
             f.calendar_date,
             f.venue_address,
             f.notes,
@@ -1788,6 +1804,7 @@ def get_fixtures_with_results(conn):
             d['match_type'] = 'Club Event'
         raw_bf = (d.get('bowling_format') or '').strip() or (d.get('cal_bowling_format') or '').strip()
         d['bowling_format'] = normalize_bowling_format(raw_bf, d.get('match_type', ''))
+        d['fixture_status'] = normalize_fixture_status(d.get('fixture_status', ''))
         d['display_notes'] = ((d.get('notes') or '').strip() or (d.get('cal_public_notes') or '').strip())
         if d.get('venue') == 'Away':
             is_club_event = d.get('match_type') in ('Club', 'Club Event')
@@ -2522,6 +2539,7 @@ def index():
         fixture_confirm_payload=None,
         bowling_formats=BOWLING_FORMATS,
         default_bowling_format=DEFAULT_BOWLING_FORMAT,
+        fixture_statuses=FIXTURE_STATUSES,
         fixture_counts=fixture_counts,
         season_counts=season_counts,
         stats=stats,
@@ -2669,6 +2687,7 @@ def fixture_detail_view(fixture_id):
         fixture_confirm_payload=fixture_confirm_payload,
         bowling_formats=BOWLING_FORMATS,
         default_bowling_format=DEFAULT_BOWLING_FORMAT,
+        fixture_statuses=FIXTURE_STATUSES,
         fixture_counts={'total': active_fixtures_count, 'upcoming': 0, 'played': 0},
         season_counts={'total': 0, 'played': 0, 'ncl_total': 0, 'ncl_played': 0, 'ncl_remaining': 0},
         stats=stats,
@@ -2729,6 +2748,7 @@ def edit_fixture(fixture_id):
     elif match_type not in ('NCL', 'Friendly'):
         match_type = 'NCL'
     bowling_format = normalize_bowling_format(request.form.get('bowling_format', DEFAULT_BOWLING_FORMAT), match_type)
+    fixture_status = normalize_fixture_status(request.form.get('fixture_status', row['fixture_status'] if 'fixture_status' in row.keys() else DEFAULT_FIXTURE_STATUS))
     start_time = request.form.get('start_time', '').strip()[:30]
     venue_address = request.form.get('venue_address', '').strip()[:300] if venue == 'Away' else ''
     notes = request.form.get('notes', '').strip()[:500]
@@ -2798,13 +2818,35 @@ def edit_fixture(fixture_id):
 
     cursor.execute('''
         UPDATE fixtures
-        SET fixture_date = ?, opponent = ?, venue = ?, match_type = ?, bowling_format = ?, start_time = ?, format_rinks = '', calendar_date = ?, venue_address = ?, notes = ?
+        SET fixture_date = ?, opponent = ?, venue = ?, match_type = ?, bowling_format = ?, fixture_status = ?, start_time = ?, format_rinks = '', calendar_date = ?, venue_address = ?, notes = ?
         WHERE id = ?
-    ''', (fixture_date, opponent, venue, match_type, bowling_format, start_time, new_cal_date, venue_address, notes, fixture_id))
+    ''', (fixture_date, opponent, venue, match_type, bowling_format, fixture_status, start_time, new_cal_date, venue_address, notes, fixture_id))
 
     conn.commit()
     conn.close()
     flash(f'Updated "{opponent}" ({fixture_date}).', 'success')
+    return redirect(next_url)
+
+
+@app.route('/fixture/<int:fixture_id>/status', methods=['POST'])
+def save_fixture_status(fixture_id):
+    next_url = _safe_local_next_url(request.form.get('next_url', ''), f'/fixture/{fixture_id}')
+    if not is_secretary() or not verify_csrf_and_origin():
+        flash('Fixtures Secretary login required to update fixture status.', 'error')
+        return redirect(next_url)
+
+    new_status = normalize_fixture_status(request.form.get('fixture_status', ''))
+    conn = get_db()
+    row = conn.execute('SELECT id, opponent FROM fixtures WHERE id = ?', (fixture_id,)).fetchone()
+    if not row:
+        conn.close()
+        flash('Fixture not found.', 'error')
+        return redirect(url_for('index', view='fixtures'))
+
+    conn.execute('UPDATE fixtures SET fixture_status = ? WHERE id = ?', (new_status, fixture_id))
+    conn.commit()
+    conn.close()
+    flash(f'Fixture status for "{row["opponent"]}" updated to {new_status}.', 'success')
     return redirect(next_url)
 
 
@@ -8290,8 +8332,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                     <span class="outcome-badge {{ fixture_detail.result_class }}">
                         {{ fixture_detail.result }} &bull; {{ fixture_detail.hp_disp }} - {{ fixture_detail.ap_disp }}
                     </span>
+                {% elif fixture_detail.fixture_status == 'Confirmed' %}
+                    <span class="outcome-badge" style="background:#dcfce7; color:#166534; border:1px solid #86efac;">✅ Confirmed</span>
                 {% else %}
-                    <span class="outcome-badge outcome-scheduled">⏳ Scheduled</span>
+                    <span class="outcome-badge" style="background:#fef3c7; color:#92400e; border:1px solid #fcd34d;">🔄 In Progress</span>
                 {% endif %}
             </div>
         </div>
@@ -8319,6 +8363,24 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             <div class="detail-info-item">
                 <div class="detail-info-label">Bowling Format</div>
                 <div class="detail-info-value">🎳 {{ fixture_detail.bowling_format or default_bowling_format }}</div>
+            </div>
+            <div class="detail-info-item">
+                <div class="detail-info-label">Fixture Status</div>
+                {% if is_secretary %}
+                <form method="POST" action="/fixture/{{ fixture_detail.fixture_id }}/status" style="margin:4px 0 0;">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <input type="hidden" name="next_url" value="/fixture/{{ fixture_detail.fixture_id }}">
+                    <select id="detailFixtureStatusSelect" name="fixture_status" aria-label="Fixture Status" onchange="this.form.submit()" style="margin:0; padding:6px 10px; font-weight:700; font-size:0.88rem; border-radius:6px; {% if fixture_detail.fixture_status == 'Confirmed' %}background:#dcfce7; color:#166534; border:1px solid #86efac;{% else %}background:#fef3c7; color:#92400e; border:1px solid #fcd34d;{% endif %}">
+                        {% for fst in fixture_statuses %}
+                        <option value="{{ fst }}" {% if fixture_detail.fixture_status == fst %}selected{% endif %}>{{ fst }}</option>
+                        {% endfor %}
+                    </select>
+                </form>
+                {% else %}
+                <div class="detail-info-value" style="{% if fixture_detail.fixture_status == 'Confirmed' %}color:#166534;{% else %}color:#92400e;{% endif %}">
+                    {% if fixture_detail.fixture_status == 'Confirmed' %}✅ Confirmed{% else %}🔄 In Progress{% endif %}
+                </div>
+                {% endif %}
             </div>
             {% endif %}
         </div>
@@ -8449,6 +8511,15 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                             {% endfor %}
                         </select>
                     </div>
+                </div>
+
+                <div id="detailEditStatusWrap" {% if fixture_detail.match_type == 'Club Event' %}style="display:none;"{% endif %}>
+                    <label for="detailEditStatus">Fixture Status</label>
+                    <select id="detailEditStatus" name="fixture_status">
+                        {% for fst in fixture_statuses %}
+                        <option value="{{ fst }}" {% if fixture_detail.fixture_status == fst %}selected{% endif %}>{{ fst }}</option>
+                        {% endfor %}
+                    </select>
                 </div>
 
                 <div id="detailEditAddrWrap" {% if fixture_detail.venue != 'Away' %}style="display:none;"{% endif %}>
@@ -8585,8 +8656,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                         <span class="outcome-badge {{ sf.result_class }}">
                             {{ sf.result }} &bull; {{ sf.hp_disp }} - {{ sf.ap_disp }}
                         </span>
+                    {% elif sf.fixture_status == 'Confirmed' %}
+                        <span class="outcome-badge" style="background:#dcfce7; color:#166534; border:1px solid #86efac;">✅ Confirmed</span>
                     {% else %}
-                        <span class="outcome-badge outcome-scheduled">⏳ Scheduled</span>
+                        <span class="outcome-badge" style="background:#fef3c7; color:#92400e; border:1px solid #fcd34d;">🔄 In Progress</span>
                     {% endif %}
                 </div>
             </div>
@@ -11488,10 +11561,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         const lbl = document.getElementById('detailEditOppLabel');
         const opp = document.getElementById('detailEditOpp');
         const bfWrap = document.getElementById('detailEditBowlingFormatWrap');
+        const stWrap = document.getElementById('detailEditStatusWrap');
         if (!sel || !lbl || !opp) return;
         const isClub = sel.value === 'Club Event';
         lbl.textContent = isClub ? 'Event Name *' : 'Opposing Team *';
         if (bfWrap) bfWrap.style.display = isClub ? 'none' : 'block';
+        if (stWrap) stWrap.style.display = isClub ? 'none' : 'block';
         if (isClub) {
             opp.removeAttribute('list');
         } else {
