@@ -2150,6 +2150,30 @@ def get_calendar_2027_data(conn, month_filter: str, dow_filter: str, state_filte
 
     # Confirmed fixtures summary text (for easy copy/share)
     confirmed_slots = [s for s in all_slots if s['state'] == 'Confirmed']
+    known_club_names = get_known_club_names(conn)
+
+    # Group confirmed fixtures by club (including known clubs with 0 fixtures)
+    grouped_by_club = {}
+    for cname in known_club_names:
+        clean_name = (cname or '').strip()
+        if not clean_name:
+            continue
+        ckey = normalize_club_key(clean_name) or clean_name.lower()
+        if ckey not in grouped_by_club:
+            grouped_by_club[ckey] = {'name': clean_name, 'items': []}
+
+    for cs in confirmed_slots:
+        club_name = (cs['opponent'] or 'TBC').strip() or 'TBC'
+        ckey = normalize_club_key(club_name) or club_name.lower()
+        if ckey not in grouped_by_club:
+            grouped_by_club[ckey] = {'name': club_name, 'items': []}
+        grouped_by_club[ckey]['items'].append(cs)
+
+    clubs_without_fixtures = sorted(
+        [grp['name'] for grp in grouped_by_club.values() if not grp['items']],
+        key=lambda s: s.lower(),
+    )
+
     summary_lines = [
         "NORTHWICK BOWLING CLUB (Blockley, Moreton-in-Marsh, GL56 9BB)",
         f"{active_year} Season Confirmed Fixtures ({range_label})",
@@ -2172,45 +2196,46 @@ def get_calendar_2027_data(conn, month_filter: str, dow_filter: str, state_filte
                 parts.append(cs['venue'] or 'TBC')
             summary_lines.append("")
             summary_lines.append("  ".join(parts))
+    if clubs_without_fixtures:
+        summary_lines.append("")
+        summary_lines.append("-" * 54)
+        summary_lines.append(f"Teams Without a Fixture ({len(clubs_without_fixtures)}):")
+        for cname in clubs_without_fixtures:
+            summary_lines.append(f"  - {cname}")
     fixture_summary_text = "\n".join(summary_lines)
 
-    # Confirmed fixtures summary sorted & grouped by Club Name
+    # Confirmed fixtures summary sorted & grouped by Club Name (including teams with no fixture)
     club_summary_lines = [
         "NORTHWICK BOWLING CLUB (Blockley, Moreton-in-Marsh, GL56 9BB)",
         f"{active_year} Season Confirmed Fixtures by Club ({range_label})",
         "=" * 62,
     ]
-    if not confirmed_slots:
+    if not grouped_by_club:
         club_summary_lines.append("")
-        club_summary_lines.append(f"No confirmed {active_year} fixtures yet.")
+        club_summary_lines.append(f"No clubs or confirmed {active_year} fixtures yet.")
     else:
-        grouped_by_club = {}
-        for cs in confirmed_slots:
-            club_name = (cs['opponent'] or 'TBC').strip() or 'TBC'
-            key = club_name.lower()
-            if key not in grouped_by_club:
-                grouped_by_club[key] = {'name': club_name, 'items': []}
-            grouped_by_club[key]['items'].append(cs)
-
-        for key in sorted(grouped_by_club.keys()):
-            grp = grouped_by_club[key]
+        for grp in sorted(grouped_by_club.values(), key=lambda g: g['name'].lower()):
             items = sorted(grp['items'], key=lambda x: x['slot_date'])
             cnt = len(items)
             club_summary_lines.append("")
-            club_summary_lines.append(f"{grp['name']} ({cnt} fixture{'' if cnt == 1 else 's'})")
-            for cs in items:
-                parts = [f"  {cs['day_of_week']} {cs['short_date']} {active_year}"]
-                if cs['match_type']:
-                    parts.append(f"[{cs['match_type']}]")
-                if cs['start_time']:
-                    parts.append(cs['start_time'])
-                if cs.get('bowling_format'):
-                    parts.append(cs['bowling_format'])
-                if cs['venue'] == 'Away' and cs.get('display_address'):
-                    parts.append(f"Away @ {cs['display_address']}")
-                else:
-                    parts.append(cs['venue'] or 'TBC')
-                club_summary_lines.append("  ".join(parts))
+            if cnt == 0:
+                club_summary_lines.append(f"{grp['name']} (0 fixtures)")
+                club_summary_lines.append("  No fixture scheduled")
+            else:
+                club_summary_lines.append(f"{grp['name']} ({cnt} fixture{'' if cnt == 1 else 's'})")
+                for cs in items:
+                    parts = [f"  {cs['day_of_week']} {cs['short_date']} {active_year}"]
+                    if cs['match_type']:
+                        parts.append(f"[{cs['match_type']}]")
+                    if cs['start_time']:
+                        parts.append(cs['start_time'])
+                    if cs.get('bowling_format'):
+                        parts.append(cs['bowling_format'])
+                    if cs['venue'] == 'Away' and cs.get('display_address'):
+                        parts.append(f"Away @ {cs['display_address']}")
+                    else:
+                        parts.append(cs['venue'] or 'TBC')
+                    club_summary_lines.append("  ".join(parts))
     fixture_summary_by_club_text = "\n".join(club_summary_lines)
 
     return {
@@ -4202,7 +4227,7 @@ def export_calendar_txt():
 
 @app.route('/calendar/export.csv')
 def export_calendar_csv():
-    """Exports confirmed active-season fixtures as a CSV file (sorted by date or by club name)."""
+    """Exports confirmed active-season fixtures as a CSV file (sorted by date or by club name), including teams without a fixture."""
     conn = get_db()
     if not can_access_calendar(conn):
         conn.close()
@@ -4210,29 +4235,18 @@ def export_calendar_csv():
     active_year = get_active_season_year(conn)
     season_start, season_end = get_season_bounds(active_year)
     addr_map = get_club_addresses_map(conn)
+    known_club_names = get_known_club_names(conn)
     sort_by = request.args.get('sort', 'date').strip().lower()
-    order_sql = 'LOWER(COALESCE(opponent, \'\')) ASC, slot_date ASC' if sort_by == 'club' else 'slot_date ASC'
-    confirmed = conn.execute(f'''
+    confirmed = conn.execute('''
         SELECT slot_date, day_of_week, opponent, venue, venue_address, match_type, bowling_format, start_time, public_notes
         FROM calendar_slots
         WHERE state = 'Confirmed' AND slot_date >= ? AND slot_date <= ?
-        ORDER BY {order_sql}
+        ORDER BY slot_date ASC
     ''', (season_start.isoformat(), season_end.isoformat())).fetchall()
     conn.close()
 
-    output = io.StringIO()
-    writer = csv.writer(output, lineterminator='\r\n')
-    writer.writerow([
-        'Date',
-        'Day',
-        'Club Name',
-        'Start Time',
-        'Venue',
-        'Competition',
-        'Bowling Format',
-        'Ground Address',
-        'Notes',
-    ])
+    csv_records = []
+    clubs_with_fixture_keys = set()
     for row in confirmed:
         opp = (row['opponent'] or 'TBC').strip()
         venue = (row['venue'] or 'Home').strip()
@@ -4242,16 +4256,73 @@ def export_calendar_csv():
             ground_addr = resolve_away_address(row['venue_address'] or '', opp, addr_map, prefer_directory=True)
         else:
             ground_addr = HOME_GROUND_ADDRESS
+        ckey = normalize_club_key(opp) or opp.lower()
+        clubs_with_fixture_keys.add(ckey)
+        csv_records.append({
+            'date': row['slot_date'],
+            'day': row['day_of_week'],
+            'club': opp,
+            'status': 'Confirmed',
+            'start_time': row['start_time'] or '',
+            'venue': venue,
+            'competition': mtype,
+            'bowling_format': bfmt,
+            'ground_address': ground_addr,
+            'notes': row['public_notes'] or '',
+        })
+
+    # Include known clubs that do not yet have a confirmed fixture
+    for cname in known_club_names:
+        clean_name = (cname or '').strip()
+        if not clean_name:
+            continue
+        ckey = normalize_club_key(clean_name) or clean_name.lower()
+        if ckey not in clubs_with_fixture_keys:
+            clubs_with_fixture_keys.add(ckey)
+            csv_records.append({
+                'date': '',
+                'day': '',
+                'club': clean_name,
+                'status': 'No Fixture',
+                'start_time': '',
+                'venue': '',
+                'competition': '',
+                'bowling_format': '',
+                'ground_address': '',
+                'notes': '',
+            })
+
+    if sort_by == 'club':
+        csv_records.sort(key=lambda r: (r['club'].lower(), 1 if not r['date'] else 0, r['date']))
+    else:
+        csv_records.sort(key=lambda r: (1 if not r['date'] else 0, r['date'], r['club'].lower()))
+
+    output = io.StringIO()
+    writer = csv.writer(output, lineterminator='\r\n')
+    writer.writerow([
+        'Date',
+        'Day',
+        'Club Name',
+        'Status',
+        'Start Time',
+        'Venue',
+        'Competition',
+        'Bowling Format',
+        'Ground Address',
+        'Notes',
+    ])
+    for rec in csv_records:
         writer.writerow([
-            _csv_safe_cell(row['slot_date']),
-            _csv_safe_cell(row['day_of_week']),
-            _csv_safe_cell(opp),
-            _csv_safe_cell(row['start_time'] or ''),
-            _csv_safe_cell(venue),
-            _csv_safe_cell(mtype),
-            _csv_safe_cell(bfmt),
-            _csv_safe_cell(ground_addr),
-            _csv_safe_cell(row['public_notes'] or ''),
+            _csv_safe_cell(rec['date']),
+            _csv_safe_cell(rec['day']),
+            _csv_safe_cell(rec['club']),
+            _csv_safe_cell(rec['status']),
+            _csv_safe_cell(rec['start_time']),
+            _csv_safe_cell(rec['venue']),
+            _csv_safe_cell(rec['competition']),
+            _csv_safe_cell(rec['bowling_format']),
+            _csv_safe_cell(rec['ground_address']),
+            _csv_safe_cell(rec['notes']),
         ])
 
     fname = (
