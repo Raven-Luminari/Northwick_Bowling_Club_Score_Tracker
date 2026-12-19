@@ -1700,6 +1700,12 @@ def get_season_stats(conn):
     total_played = len(all_matches)
     ncl_played = 0
     friendly_played = 0
+    ncl_wins = 0
+    ncl_draws = 0
+    ncl_losses = 0
+    friendly_wins = 0
+    friendly_draws = 0
+    friendly_losses = 0
     ncl_home_pts = 0.0
     ncl_away_pts = 0.0
     ncl_shots_for = 0
@@ -1724,7 +1730,8 @@ def get_season_stats(conn):
         total_away_shots += m_shots_away
 
         m_type = m['match_type'] if 'match_type' in m.keys() and m['match_type'] else 'NCL'
-        if m_type == 'NCL':
+        is_ncl = (m_type == 'NCL')
+        if is_ncl:
             ncl_played += 1
             ncl_home_pts += h_pts
             ncl_away_pts += a_pts
@@ -1735,15 +1742,33 @@ def get_season_stats(conn):
 
         if h_pts > a_pts:
             wins += 1
+            if is_ncl:
+                ncl_wins += 1
+            else:
+                friendly_wins += 1
         elif h_pts < a_pts:
             losses += 1
+            if is_ncl:
+                ncl_losses += 1
+            else:
+                friendly_losses += 1
         else:
             draws += 1
+            if is_ncl:
+                ncl_draws += 1
+            else:
+                friendly_draws += 1
 
     return {
         'played': total_played,
         'ncl_played': ncl_played,
         'friendly_played': friendly_played,
+        'ncl_wins': ncl_wins,
+        'ncl_draws': ncl_draws,
+        'ncl_losses': ncl_losses,
+        'friendly_wins': friendly_wins,
+        'friendly_draws': friendly_draws,
+        'friendly_losses': friendly_losses,
         'ncl_home_pts': int(ncl_home_pts) if ncl_home_pts.is_integer() else ncl_home_pts,
         'ncl_away_pts': int(ncl_away_pts) if ncl_away_pts.is_integer() else ncl_away_pts,
         'ncl_shots_for': ncl_shots_for,
@@ -1783,6 +1808,10 @@ def get_fixtures_with_results(conn):
             m.id as match_id,
             m.home_points,
             m.away_points,
+            m.rink1_home, m.rink1_away,
+            m.rink2_home, m.rink2_away,
+            m.rink3_home, m.rink3_away,
+            m.rink4_home, m.rink4_away,
             (m.rink1_home + m.rink2_home + m.rink3_home + m.rink4_home) as agg_home,
             (m.rink1_away + m.rink2_away + m.rink3_away + m.rink4_away) as agg_away
         FROM fixtures f
@@ -1836,6 +1865,89 @@ def get_fixtures_with_results(conn):
             d['result_class'] = 'outcome-scheduled'
         fixtures_list.append(d)
     return fixtures_list
+
+
+def get_unconfirmed_and_unbooked_data(conn, fixtures, cal_data=None):
+    """
+    Secretary-only helper returning:
+      - unconfirmed_fixtures: active non-Club-Event fixtures whose fixture_status != 'Confirmed'
+      - clubs_without_fixtures: known clubs with 0 active-season fixtures, enriched with secretary details
+    """
+    unconfirmed_fixtures = []
+    booked_keys = set()
+    booked_low = set()
+
+    for f in fixtures:
+        if f.get('match_type') in ('Club', 'Club Event'):
+            continue
+        opp = (f.get('opponent') or '').strip()
+        if opp:
+            k = normalize_club_key(opp)
+            if k:
+                booked_keys.add(k)
+            booked_low.add(opp.lower())
+        if normalize_fixture_status(f.get('fixture_status', '')) != 'Confirmed':
+            item = dict(f)
+            item['pretty_date'] = format_pretty_date(item['fixture_date'])
+            item['short_date'] = format_short_date(item['fixture_date'])
+            unconfirmed_fixtures.append(item)
+
+    # Map pending calendar requests by club key so Secretary sees if a club already requested a slot
+    pending_by_key = {}
+    pending_by_low = {}
+    pending_list = (cal_data or {}).get('pending_requests', []) if isinstance(cal_data, dict) else []
+    for req in pending_list:
+        vc = (req.get('visiting_club') or '').strip()
+        if not vc:
+            continue
+        vk = normalize_club_key(vc)
+        label = req.get('pretty_date') or req.get('slot_date') or ''
+        if vk and vk not in pending_by_key:
+            pending_by_key[vk] = label
+        if vc.lower() not in pending_by_low:
+            pending_by_low[vc.lower()] = label
+
+    sec_rows = get_club_secretaries(conn)
+    sec_by_key = {}
+    sec_by_low = {}
+    for s in sec_rows:
+        cname = (s.get('club_name') or '').strip()
+        if not cname:
+            continue
+        ck = normalize_club_key(cname)
+        if ck and ck not in sec_by_key:
+            sec_by_key[ck] = s
+        if cname.lower() not in sec_by_low:
+            sec_by_low[cname.lower()] = s
+
+    clubs_without_fixtures = []
+    seen_club_keys = set()
+    for club_name in get_known_club_names(conn):
+        cname = (club_name or '').strip()
+        if not cname:
+            continue
+        ck = normalize_club_key(cname)
+        clow = cname.lower()
+        dedup_id = ck or clow
+        if dedup_id in seen_club_keys:
+            continue
+        seen_club_keys.add(dedup_id)
+        if (ck and ck in booked_keys) or clow in booked_low:
+            continue
+        s = sec_by_key.get(ck) or sec_by_low.get(clow) or {}
+        pending_date = pending_by_key.get(ck) or pending_by_low.get(clow) or ''
+        clubs_without_fixtures.append({
+            'club_name': cname,
+            'secretary_id': s.get('id', ''),
+            'contact_name': s.get('contact_name', '') or '',
+            'contact_email': s.get('contact_email', '') or '',
+            'contact_phone': s.get('contact_phone', '') or '',
+            'address': s.get('address', '') or '',
+            'pending_date': pending_date,
+        })
+
+    clubs_without_fixtures.sort(key=lambda c: c['club_name'].lower())
+    return unconfirmed_fixtures, clubs_without_fixtures
 
 
 def infer_match_type(format_rinks: str, explicit_type: str = '') -> str:
@@ -2402,11 +2514,20 @@ def index():
         conn.close()
         abort(404)
 
-    if view == 'danger' and not sec_mode:
+    if view in ('secretary', 'unconfirmed', 'danger') and not sec_mode:
         conn.close()
         abort(404)
 
-    if view not in ('home', 'calendar', 'fixtures', 'results', 'record', 'secretaries', 'danger'):
+    if view == 'results':
+        conn.close()
+        redirect_kwargs = {'view': 'fixtures'}
+        if filter_type in ('NCL', 'Friendly'):
+            redirect_kwargs['filter'] = filter_type
+        if request.args.get('import_old', '') == '1':
+            redirect_kwargs['import_old'] = '1'
+        return redirect(url_for('index', **redirect_kwargs))
+
+    if view not in ('home', 'calendar', 'fixtures', 'record', 'secretary', 'secretaries', 'unconfirmed', 'danger'):
         view = 'home'
 
     stats = get_season_stats(conn)
@@ -2494,11 +2615,17 @@ def index():
     club_secretaries = []
     club_secretaries_map = {}
     secretaries_filled_count = 0
+    unconfirmed_fixtures = []
+    clubs_without_fixtures = []
     if sec_mode:
         club_secretaries = get_club_secretaries(conn)
         secretaries_filled_count = sum(1 for s in club_secretaries if s['has_details'])
+        unconfirmed_fixtures, clubs_without_fixtures = get_unconfirmed_and_unbooked_data(conn, fixtures, cal_data)
     if can_cal:
         club_secretaries_map = build_club_secretaries_map(conn)
+
+    linked_match_ids = {f['match_id'] for f in fixtures if f.get('match_id') is not None}
+    unlinked_matches = [m for m in matches if m['id'] not in linked_match_ids]
 
     historical_results = get_historical_results(conn)
     club_news = get_club_news(conn)
@@ -2520,10 +2647,13 @@ def index():
         active_view=view,
         current_filter=filter_type,
         matches=matches,
+        unlinked_matches=unlinked_matches,
         archived_matches=archived_matches,
         archived_fixtures_count=archived_fixtures_count,
         active_matches_count=active_matches_count,
         historical_results=historical_results,
+        unconfirmed_fixtures=unconfirmed_fixtures,
+        clubs_without_fixtures=clubs_without_fixtures,
         club_news=club_news,
         news_categories=NEWS_CATEGORIES,
         today_iso=date.today().isoformat(),
@@ -2658,6 +2788,11 @@ def fixture_detail_view(fixture_id):
     known_clubs = get_known_club_names(conn)
     club_addresses_map = get_club_addresses_map(conn)
     club_secretaries_map = build_club_secretaries_map(conn) if can_cal else {}
+    unconfirmed_fixtures = []
+    clubs_without_fixtures = []
+    if sec_mode:
+        all_active_fix = get_fixtures_with_results(conn)
+        unconfirmed_fixtures, clubs_without_fixtures = get_unconfirmed_and_unbooked_data(conn, all_active_fix, cal_data)
     active_matches_count = conn.execute('SELECT COUNT(*) FROM matches WHERE COALESCE(archived, 0) = 0').fetchone()[0]
     active_fixtures_count = conn.execute('SELECT COUNT(*) FROM fixtures WHERE COALESCE(archived, 0) = 0').fetchone()[0]
     has_club_pin_or_sec = bool(get_env_club_pin() or sec_auth['configured'])
@@ -2668,10 +2803,13 @@ def fixture_detail_view(fixture_id):
         active_view='fixture_detail',
         current_filter='all',
         matches=[],
+        unlinked_matches=[],
         archived_matches=[],
         archived_fixtures_count=0,
         active_matches_count=active_matches_count,
         historical_results=[],
+        unconfirmed_fixtures=unconfirmed_fixtures,
+        clubs_without_fixtures=clubs_without_fixtures,
         club_news=[],
         news_categories=NEWS_CATEGORIES,
         today_iso=date.today().isoformat(),
@@ -3248,7 +3386,7 @@ def secretary_setup():
     session.permanent = True
     session['is_secretary'] = True
     flash('Fixtures Secretary passcode saved! You are now signed into Secretary Mode.', 'success')
-    return redirect(url_for('index', view='calendar'))
+    return redirect(url_for('index', view='secretary'))
 
 
 @app.route('/secretary/login', methods=['POST'])
@@ -3259,7 +3397,7 @@ def secretary_login():
 
     passcode = request.form.get('passcode', '').strip()
     next_view = request.form.get('next_view', 'home').strip()
-    if next_view not in ('home', 'calendar', 'fixtures', 'results', 'record', 'secretaries'):
+    if next_view not in ('home', 'calendar', 'fixtures', 'results', 'record', 'secretary', 'secretaries', 'unconfirmed', 'danger'):
         next_view = 'home'
 
     ip = get_client_ip()
@@ -3271,7 +3409,7 @@ def secretary_login():
         conn.close()
         unit = 'second' if remaining == 1 else 'seconds'
         flash(f'Too many incorrect attempts. Please wait {remaining} {unit} before trying again.', 'error')
-        if next_view == 'calendar' and not can_cal:
+        if next_view in ('calendar', 'secretary', 'unconfirmed', 'danger') and not can_cal:
             return redirect(url_for('index', sec_login='1'))
         return redirect(url_for('index', view=next_view, sec_login='1'))
 
@@ -3282,7 +3420,7 @@ def secretary_login():
         failures, delay = record_pin_failure(ip)
         unit = 'second' if delay == 1 else 'seconds'
         flash(f'Incorrect Fixtures Secretary passcode/PIN. Please wait {delay} {unit} before trying again (attempt #{failures}).', 'error')
-        if next_view == 'calendar' and not can_cal:
+        if next_view in ('calendar', 'secretary', 'unconfirmed', 'danger') and not can_cal:
             return redirect(url_for('index', sec_login='1'))
         return redirect(url_for('index', view=next_view, sec_login='1'))
 
@@ -3290,7 +3428,7 @@ def secretary_login():
     session.permanent = True
     session['is_secretary'] = True
     flash('Fixtures Secretary Mode unlocked.', 'success')
-    target_view = 'calendar' if next_view == 'home' else next_view
+    target_view = 'secretary' if next_view == 'home' else next_view
     return redirect(url_for('index', view=target_view))
 
 
@@ -5728,11 +5866,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         /* Stats Summary Grid (3 Boxes) */
         .stats-grid {
             display: grid;
-            grid-template-columns: 1.8fr 1fr 1fr;
+            grid-template-columns: 1.55fr 0.85fr 1.6fr;
             gap: 12px;
             margin-bottom: 18px;
         }
-        @media (max-width: 720px) {
+        @media (max-width: 780px) {
             .stats-grid { grid-template-columns: 1fr; }
         }
         .stat-card {
@@ -7011,6 +7149,227 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             font-weight: 700 !important;
         }
 
+        /* Subtle Secretary Login button */
+        .btn-secretary-subtle {
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+            background: transparent;
+            color: var(--ink-muted);
+            border: 1px solid rgba(15, 23, 42, 0.14);
+            padding: 6px 11px;
+            border-radius: 6px;
+            font-family: inherit;
+            font-size: 0.78rem;
+            font-weight: 500;
+            cursor: pointer;
+            transition: color 0.15s ease, border-color 0.15s ease, background 0.15s ease;
+            white-space: nowrap;
+        }
+        .btn-secretary-subtle:hover {
+            color: var(--navy);
+            border-color: rgba(15, 23, 42, 0.28);
+            background: rgba(15, 23, 42, 0.04);
+        }
+        .mobile-sec-login-btn {
+            display: block;
+            width: 100%;
+            background: transparent;
+            color: var(--ink-muted);
+            border: 1px solid var(--ivory-border);
+            padding: 9px 12px;
+            border-radius: 6px;
+            font-family: inherit;
+            font-size: 0.84rem;
+            font-weight: 500;
+            cursor: pointer;
+            text-align: center;
+        }
+        .mobile-sec-login-btn:hover {
+            color: var(--navy);
+            background: rgba(15, 23, 42, 0.04);
+        }
+
+        /* All Games Summary card */
+        .stat-card-allgames {
+            background: linear-gradient(180deg, #ffffff 0%, #f8fafc 100%);
+            border: 1px solid var(--border);
+            padding: 12px 14px;
+        }
+        .all-games-rows {
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+        }
+        .all-games-row {
+            display: grid;
+            grid-template-columns: 1.1fr repeat(3, 1fr);
+            align-items: center;
+            gap: 6px;
+            background: #ffffff;
+            border: 1px solid #e2e8f0;
+            border-radius: 7px;
+            padding: 5px 8px;
+            font-size: 0.78rem;
+        }
+        .all-games-cat {
+            text-align: left;
+            font-weight: 800;
+            color: var(--text);
+            font-size: 0.76rem;
+            letter-spacing: 0.01em;
+        }
+        .wdl-chip {
+            display: inline-flex;
+            align-items: baseline;
+            justify-content: center;
+            gap: 2px;
+            font-weight: 800;
+            font-size: 0.86rem;
+            padding: 2px 4px;
+            border-radius: 5px;
+        }
+        .wdl-chip small {
+            font-size: 0.66rem;
+            font-weight: 700;
+            opacity: 0.82;
+        }
+        .wdl-win { background: #dcfce7; color: #166534; }
+        .wdl-draw { background: #f1f5f9; color: #475569; }
+        .wdl-loss { background: #fee2e2; color: #991b1b; }
+
+        /* Compact rink score pills on merged Fixtures & Results cards */
+        .fixture-rinks-strip {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 6px;
+            margin-top: 6px;
+        }
+        .fixture-rink-pill {
+            font-size: 0.74rem;
+            font-weight: 700;
+            padding: 2px 8px;
+            border-radius: 6px;
+            background: #ffffff;
+            border: 1px solid var(--border);
+            color: var(--text);
+        }
+        .fixture-rink-pill.r-win { background: #f0fdf4; border-color: #bbf7d0; color: #166534; }
+        .fixture-rink-pill.r-loss { background: #fef2f2; border-color: #fecaca; color: #991b1b; }
+
+        /* Secretary Mode Hub Page */
+        .sec-hub-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+            gap: 14px;
+            margin-top: 14px;
+        }
+        .sec-hub-tile {
+            display: flex;
+            flex-direction: column;
+            align-items: flex-start;
+            text-align: left;
+            gap: 6px;
+            padding: 16px 18px;
+            background: #ffffff;
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            text-decoration: none;
+            color: var(--text);
+            cursor: pointer;
+            font-family: inherit;
+            transition: border-color 0.15s ease, box-shadow 0.15s ease, transform 0.12s ease;
+            position: relative;
+        }
+        .sec-hub-tile:hover {
+            border-color: var(--primary);
+            box-shadow: 0 4px 12px rgba(11, 70, 40, 0.08);
+            transform: translateY(-1px);
+        }
+        .sec-hub-tile-highlight {
+            background: linear-gradient(180deg, #ffffff 0%, #fffbeb 100%);
+            border-color: #fde68a;
+        }
+        .sec-hub-tile-highlight:hover {
+            border-color: #f59e0b;
+        }
+        .sec-hub-tile-top {
+            width: 100%;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+        }
+        .sec-hub-tile-icon {
+            font-size: 1.35rem;
+            line-height: 1;
+        }
+        .sec-hub-tile-title {
+            font-size: 0.98rem;
+            font-weight: 800;
+            color: var(--text);
+            margin-top: 2px;
+        }
+        .sec-hub-tile-desc {
+            font-size: 0.8rem;
+            color: var(--muted);
+            line-height: 1.4;
+        }
+        .sec-hub-footer-bar {
+            margin-top: 22px;
+            padding-top: 16px;
+            border-top: 1px dashed var(--border);
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            flex-wrap: wrap;
+        }
+
+        /* Unconfirmed Fixtures & Clubs Without Fixture Report */
+        .unconfirmed-kpi-grid {
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 12px;
+            margin-bottom: 18px;
+        }
+        @media (max-width: 680px) {
+            .unconfirmed-kpi-grid { grid-template-columns: 1fr; }
+        }
+        .unconfirmed-kpi {
+            background: var(--card-bg);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 14px 16px;
+            text-align: center;
+        }
+        .unconfirmed-kpi-val {
+            font-size: 1.55rem;
+            font-weight: 800;
+            line-height: 1.1;
+        }
+        .unconfirmed-kpi-lbl {
+            font-size: 0.74rem;
+            font-weight: 800;
+            text-transform: uppercase;
+            letter-spacing: 0.04em;
+            color: var(--muted);
+            margin-top: 4px;
+        }
+        .unconfirmed-item {
+            border: 1px solid var(--border);
+            border-left: 4px solid #f59e0b;
+            border-radius: 10px;
+            padding: 13px 15px;
+            margin-bottom: 10px;
+            background: #ffffff;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            flex-wrap: wrap;
+        }
+
         footer {
             text-align: center;
             margin-top: 32px;
@@ -7027,9 +7386,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             <a href="/" class="site-brand">Northwick Bowling Club</a>
 
             <nav class="site-nav" aria-label="Primary">
-                <a href="/?view=fixtures" class="site-nav-link {% if active_view in ('fixtures', 'fixture_detail') %}active{% endif %}">Fixtures</a>
-                <a href="/?view=results" class="site-nav-link {% if active_view == 'results' %}active{% endif %}">Results</a>
-                <a href="/?view=record" class="site-nav-link {% if active_view == 'record' %}active{% endif %}">Record Score</a>
+                <a href="/?view=fixtures" class="site-nav-link {% if active_view in ('fixtures', 'fixture_detail') %}active{% endif %}">Fixtures &amp; Results</a>
                 <a href="/#news" class="site-nav-link">News</a>
                 <a href="/#membership" class="site-nav-link">Membership</a>
                 <a href="/#location" class="site-nav-link">Find Us</a>
@@ -7037,15 +7394,13 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 <a href="/?view=calendar" class="site-nav-link {% if active_view == 'calendar' %}active{% endif %}">{{ active_season_year }} Calendar</a>
                 {% endif %}
                 {% if is_secretary %}
-                <a href="/?view=secretaries" class="site-nav-link {% if active_view == 'secretaries' %}active{% endif %}">Secretaries</a>
+                <a href="/?view=secretary" class="site-nav-link {% if active_view in ('secretary', 'secretaries', 'unconfirmed', 'danger', 'record') %}active{% endif %}">Secretary</a>
                 {% endif %}
             </nav>
 
             <div class="site-header-actions">
-                {% if active_view == 'home' or is_secretary %}
-                    <a href="/#membership" class="btn-heritage-primary site-header-desktop-cta">Join the Club</a>
-                {% else %}
-                    <button type="button" class="btn-heritage-primary site-header-desktop-cta" onclick="openModal('secretaryAuthModal')">Secretary Login</button>
+                {% if not is_secretary %}
+                    <button type="button" class="btn-secretary-subtle site-header-desktop-cta" onclick="openModal('secretaryAuthModal')">Secretary Login</button>
                 {% endif %}
                 <button type="button" class="mobile-menu-btn" id="mobileMenuBtn" aria-label="Open navigation menu" aria-expanded="false" onclick="toggleMobileNav()">☰</button>
             </div>
@@ -7053,9 +7408,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
         <nav id="mobileNavDrawer" class="mobile-nav-drawer" aria-label="Mobile navigation">
             <a href="/" onclick="toggleMobileNav(false)">Home</a>
-            <a href="/?view=fixtures" onclick="toggleMobileNav(false)">Fixtures</a>
-            <a href="/?view=results" onclick="toggleMobileNav(false)">Results</a>
-            <a href="/?view=record" onclick="toggleMobileNav(false)">Record Score</a>
+            <a href="/?view=fixtures" onclick="toggleMobileNav(false)">Fixtures &amp; Results</a>
             <a href="/#news" onclick="toggleMobileNav(false)">Club News</a>
             <a href="/#membership" onclick="toggleMobileNav(false)">Membership</a>
             <a href="/#location" onclick="toggleMobileNav(false)">Find Us</a>
@@ -7063,16 +7416,13 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             <a href="/?view=calendar" onclick="toggleMobileNav(false)">{{ active_season_year }} Calendar</a>
             {% endif %}
             {% if is_secretary %}
-            <a href="/?view=secretaries" onclick="toggleMobileNav(false)">Secretaries</a>
+            <a href="/?view=secretary" onclick="toggleMobileNav(false)">Secretary</a>
             {% endif %}
-            <div style="padding-top:12px;">
-                {% if not is_secretary %}
-                <button type="button" class="btn-heritage-primary" style="width:100%;" onclick="toggleMobileNav(false); openModal('secretaryAuthModal')">Secretary Login</button>
-                {% else %}
-                <a href="/#membership" class="btn-heritage-primary" style="width:100%;" onclick="toggleMobileNav(false)">Join the Club</a>
-                {% endif %}
+            {% if not is_secretary %}
+            <div style="padding-top:10px;">
+                <button type="button" class="mobile-sec-login-btn" onclick="toggleMobileNav(false); openModal('secretaryAuthModal')">Secretary Login</button>
             </div>
-            {% if is_secretary %}
+            {% else %}
             <div class="mobile-danger-section">
                 <a href="/?view=danger" class="mobile-danger-link" onclick="toggleMobileNav(false)">⚠️ Danger Area</a>
             </div>
@@ -7089,16 +7439,16 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <div class="nbc-wrap" style="padding:18px 24px 0;">
             <div class="secretary-banner" style="margin-bottom:0;">
                 <div class="secretary-banner-title">
-                    <span>Secretary Mode</span>
+                    <a href="/?view=secretary" style="color:#ffffff; text-decoration:none;">Secretary Mode</a>
                     {% if cal_data.counts.pending > 0 %}
                         <span class="badge" style="background:#f59e0b; color:#fff;">{{ cal_data.counts.pending }} Pending</span>
                     {% endif %}
                 </div>
                 <div class="secretary-banner-actions">
-                    <button type="button" class="btn-action btn-primary" onclick="openNewsEditor()">+ Add News</button>
+                    <a href="/?view=secretary" class="btn-action btn-dark">Secretary Menu</a>
+                    <a href="/?view=record" class="btn-action btn-primary">📝 Record Score</a>
+                    <a href="/?view=unconfirmed" class="btn-action btn-dark">Unconfirmed{% if unconfirmed_fixtures|length > 0 %} ({{ unconfirmed_fixtures|length }}){% endif %}</a>
                     <a href="/?view=calendar" class="btn-action btn-dark">{{ active_season_year }} Calendar</a>
-                    <button type="button" class="btn-action btn-dark" onclick="openModal('inviteShareModal')">Share Invite Link</button>
-                    <a href="/?view=secretaries" class="btn-action btn-dark">Secretaries</a>
                     <form method="POST" action="/secretary/logout" style="margin:0;">
                         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                         <button type="submit" class="btn-action btn-danger">Sign Out</button>
@@ -7134,7 +7484,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                             </p>
                             <div class="nbc-hero-ctas">
                                 <a href="#membership" class="btn-heritage-primary">Become a Member</a>
-                                <a href="/?view=fixtures" class="nbc-text-link">View Fixtures &rarr;</a>
+                                <a href="/?view=fixtures" class="nbc-text-link">Fixtures &amp; Results &rarr;</a>
                             </div>
                         </div>
 
@@ -7190,8 +7540,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                         <h2 class="nbc-section-h2">Upcoming Fixtures &amp; Events</h2>
                     </div>
                     <div style="display:flex; gap:20px; align-items:center; flex-wrap:wrap;">
-                        <a href="/?view=fixtures" class="nbc-text-link">All Season Fixtures &rarr;</a>
-                        <a href="/?view=results" class="nbc-text-link" style="color:var(--ink-muted);">Match Results &rarr;</a>
+                        <a href="/?view=fixtures" class="nbc-text-link">All Fixtures &amp; Results &rarr;</a>
                     </div>
                 </div>
 
@@ -7235,8 +7584,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                         Browse the full fixtures schedule or view previous match scorecards.
                     </p>
                     <div style="display:flex; justify-content:center; gap:12px; flex-wrap:wrap;">
-                        <a href="/?view=fixtures" class="btn-heritage-primary">View Fixtures</a>
-                        <a href="/?view=results" class="btn-heritage-outline">Match Results</a>
+                        <a href="/?view=fixtures" class="btn-heritage-primary">View Fixtures &amp; Results</a>
                     </div>
                 </div>
                 {% endif %}
@@ -7490,10 +7838,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 <div class="container">
 
     <!-- Secretary Mode Active Bar -->
-    {% if is_secretary %}
+    {% if is_secretary and active_view != 'secretary' %}
     <div class="secretary-banner">
         <div class="secretary-banner-title">
-            <span>Secretary Mode</span>
+            <a href="/?view=secretary" style="color:#ffffff; text-decoration:none;">Secretary Mode</a>
             {% if cal_data.counts.pending > 0 %}
                 <span class="badge" style="background:#f59e0b; color:#fff;">{{ cal_data.counts.pending }} Pending</span>
             {% endif %}
@@ -7506,11 +7854,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                     <a href="/?view=calendar&dow=all_days" class="btn-action btn-dark">Show All Days</a>
                 {% endif %}
             {% endif %}
-            <button type="button" class="btn-action btn-primary" onclick="openNewsEditor()">+ Add News</button>
-            <button type="button" class="btn-action btn-dark" onclick="openModal('inviteShareModal')">Share {{ active_season_year }} Calendar</button>
-            <a href="/?view=secretaries" class="btn-action btn-dark">Secretaries</a>
+            <a href="/?view=secretary" class="btn-action btn-dark">Secretary Menu</a>
+            <a href="/?view=record" class="btn-action btn-primary">📝 Record Score</a>
+            <a href="/?view=unconfirmed" class="btn-action btn-dark">Unconfirmed{% if unconfirmed_fixtures|length > 0 %} ({{ unconfirmed_fixtures|length }}){% endif %}</a>
             <button type="button" class="btn-action btn-dark" onclick="openModal('summaryModal')">Fixture Summary</button>
-            <a href="/calendar/export.ics" class="btn-action btn-dark">Download .ics</a>
+            <a href="/?view=secretaries" class="btn-action btn-dark">Secretaries</a>
             <form method="POST" action="/secretary/logout" style="margin:0;">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <button type="submit" class="btn-action btn-danger">Sign Out</button>
@@ -7535,8 +7883,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       {% endif %}
     {% endwith %}
 
-    <!-- Season Overview Statistics (Shown on Score Tracker Views) -->
-    {% if active_view in ('fixtures', 'results', 'record') %}
+    <!-- Season Overview Statistics (Shown on Fixtures & Results / Record Score Views) -->
+    {% if active_view in ('fixtures', 'record') %}
     <div class="stats-grid">
         <div class="stat-card stat-card-ncl">
             <div class="stat-card-title">🏆 NCL Summary</div>
@@ -7568,15 +7916,24 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             </div>
         </div>
 
-        <div class="stat-card">
-            <div class="stat-value">
-                <span style="color: var(--primary);">{{ season_counts.ncl_played }}</span>
-                <span style="color: var(--muted); font-size: 1.15rem; font-weight: 400; margin: 0 2px;">/</span>
-                <span style="color: #2563eb;">{{ season_counts.ncl_remaining }}</span>
+        <div class="stat-card stat-card-allgames">
+            <div class="stat-card-title">📊 All Games Summary</div>
+            <div class="all-games-rows">
+                <div class="all-games-row">
+                    <span class="all-games-cat">🏆 NCL</span>
+                    <span class="wdl-chip wdl-win" title="NCL Wins">{{ stats.ncl_wins }}<small>W</small></span>
+                    <span class="wdl-chip wdl-draw" title="NCL Draws">{{ stats.ncl_draws }}<small>D</small></span>
+                    <span class="wdl-chip wdl-loss" title="NCL Losses">{{ stats.ncl_losses }}<small>L</small></span>
+                </div>
+                <div class="all-games-row">
+                    <span class="all-games-cat">🤝 Friendlies</span>
+                    <span class="wdl-chip wdl-win" title="Friendly Wins">{{ stats.friendly_wins }}<small>W</small></span>
+                    <span class="wdl-chip wdl-draw" title="Friendly Draws">{{ stats.friendly_draws }}<small>D</small></span>
+                    <span class="wdl-chip wdl-loss" title="Friendly Losses">{{ stats.friendly_losses }}<small>L</small></span>
+                </div>
             </div>
-            <div class="stat-label">NCL Played / Remaining</div>
-            <div class="stat-sub">
-                {{ season_counts.ncl_played }} played &bull; {{ season_counts.ncl_remaining }} remaining
+            <div class="stat-sub" style="margin-top:6px;">
+                Overall: {{ stats.wins }}W &bull; {{ stats.draws }}D &bull; {{ stats.losses }}L
             </div>
         </div>
     </div>
@@ -7914,15 +8271,15 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     {% endif %}
 
     <!-- ========================================== -->
-    <!-- VIEW 1: FIXTURES (+ WON/LOST FOR PLAYED)   -->
+    <!-- VIEW 1: FIXTURES & RESULTS (MERGED)        -->
     <!-- ========================================== -->
     {% if active_view == 'fixtures' %}
     <div class="card">
         <div class="card-header" style="align-items:flex-start;">
             <div>
-                <h2 class="card-title">Season Fixtures</h2>
+                <h2 class="card-title">Fixtures &amp; Results</h2>
                 <p style="margin:4px 0 0; font-size:0.86rem; color:var(--muted);">
-                    Click any event below to open full details, directions, and match history.
+                    Season schedule and match results. Click any fixture to open full details, directions, and head-to-head history.
                 </p>
             </div>
             {% if is_secretary %}
@@ -7933,9 +8290,142 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 <button type="button" class="upload-toggle-btn" onclick="toggleUploadBox()">
                     + Add / Upload Fixtures
                 </button>
+                <button type="button" class="upload-toggle-btn" style="background:#475569;" onclick="toggleOldResultsBox()">
+                    📥 Load Old Results
+                </button>
             </div>
             {% endif %}
         </div>
+
+        {% if is_secretary or open_import_old %}
+        <div id="oldResultsBox" class="upload-section {% if open_import_old %}active{% endif %}">
+            <h3 style="margin-top:0; font-size:1rem; color:#0369a1; display:flex; align-items:center; gap:6px;">
+                <span>📥</span> Load Old / Past Season Results
+            </h3>
+            <p style="font-size:0.84rem; color:var(--muted); margin:0 0 12px;">
+                Loaded old results appear in the head-to-head history box on every Match Details page without changing current-season Score Tracker stats.
+            </p>
+            <div class="import-mode-tabs">
+                <button type="button" id="tabOldBulk" class="import-mode-btn active" onclick="switchOldResultsTab('bulk')">Upload CSV / Paste List</button>
+                <button type="button" id="tabOldSingle" class="import-mode-btn" onclick="switchOldResultsTab('single')">Add One Past Result</button>
+            </div>
+
+            <form id="oldBulkForm" method="POST" action="/results/import_historical" enctype="multipart/form-data">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="import_mode" value="bulk">
+                <input type="hidden" name="next_url" value="/?view=fixtures">
+
+                <div class="sample-format-box">
+                    <strong>Format:</strong> Date, Opponent, Venue (Home/Away), Competition (NCL/Friendly/Club), Northwick Shots, Opponent Shots, [NW Pts, Opp Pts], [Notes]<br>
+                    <em>Examples:</em><br>
+                    2026-06-14, Broadway, Away, NCL, 74, 68, 8, 2<br>
+                    12/07/2025, Overbury, Home, Friendly, 62-71<br>
+                    2025-05-22, Chipping Campden, Home, NCL, 80, 64, 10, 0, Great evening
+                </div>
+
+                <label for="hist_file_res">Select Results File (.csv, .txt)</label>
+                <input type="file" id="hist_file_res" name="historical_file" accept=".csv,.txt" style="margin-bottom:10px;">
+
+                <label for="hist_text_res">Or Paste Past Result Lines</label>
+                <textarea id="hist_text_res" name="historical_text" rows="5" placeholder="2026-06-14, Broadway, Away, NCL, 74, 68, 8, 2&#10;12/07/2025, Overbury, Home, Friendly, 62-71"></textarea>
+
+                {% if not is_secretary %}
+                <div class="pin-wrapper" style="margin-top:0; margin-bottom:12px;">
+                    <label for="hist_res_bulk_pin">Club PIN / Secretary Passcode</label>
+                    <input type="password" id="hist_res_bulk_pin" name="pin" placeholder="Enter PIN to import" required style="margin-bottom:0;">
+                </div>
+                {% endif %}
+
+                <div style="display:flex; gap:10px; align-items:center;">
+                    <button type="submit" class="btn-submit" style="padding:10px 16px; font-size:0.9rem;">📥 Import Old Results</button>
+                    <button type="button" class="btn-delete-toggle" onclick="toggleOldResultsBox()">Cancel</button>
+                </div>
+            </form>
+
+            <form id="oldSingleForm" method="POST" action="/results/import_historical" style="display:none;">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="import_mode" value="single">
+                <input type="hidden" name="next_url" value="/?view=fixtures">
+
+                <div class="form-grid-2">
+                    <div>
+                        <label for="res_hist_date">Match Date</label>
+                        <input type="date" id="res_hist_date" name="match_date" required>
+                    </div>
+                    <div>
+                        <label for="res_hist_opp">Opposing Club</label>
+                        <input type="text" id="res_hist_opp" name="opponent" list="knownClubsList" placeholder="e.g. Broadway" required maxlength="120">
+                    </div>
+                </div>
+                <div class="form-grid-2">
+                    <div>
+                        <label for="res_hist_venue">Venue</label>
+                        <select id="res_hist_venue" name="venue">
+                            <option value="Home">Home</option>
+                            <option value="Away">Away</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label for="res_hist_type">Competition</label>
+                        <select id="res_hist_type" name="match_type">
+                            <option value="NCL">NCL</option>
+                            <option value="Friendly">Friendly</option>
+                            <option value="Club Event">Club Event</option>
+                        </select>
+                    </div>
+                </div>
+                <div class="form-grid-2">
+                    <div>
+                        <label for="res_hist_nws">Northwick Shots</label>
+                        <input type="number" id="res_hist_nws" name="northwick_shots" min="0" max="500" placeholder="e.g. 74">
+                    </div>
+                    <div>
+                        <label for="res_hist_ops">Opponent Shots</label>
+                        <input type="number" id="res_hist_ops" name="opponent_shots" min="0" max="500" placeholder="e.g. 68">
+                    </div>
+                </div>
+                <div class="form-grid-2">
+                    <div>
+                        <label for="res_hist_nwp">Northwick Points (optional)</label>
+                        <input type="number" step="0.5" id="res_hist_nwp" name="northwick_points" min="0" max="100" placeholder="e.g. 8">
+                    </div>
+                    <div>
+                        <label for="res_hist_opp_p">Opponent Points (optional)</label>
+                        <input type="number" step="0.5" id="res_hist_opp_p" name="opponent_points" min="0" max="100" placeholder="e.g. 2">
+                    </div>
+                </div>
+                <div>
+                    <label for="res_hist_notes">Notes (optional)</label>
+                    <input type="text" id="res_hist_notes" name="notes" maxlength="300" placeholder="Optional match note">
+                </div>
+
+                {% if not is_secretary %}
+                <div class="pin-wrapper" style="margin-top:0; margin-bottom:12px;">
+                    <label for="hist_res_single_pin">Club PIN / Secretary Passcode</label>
+                    <input type="password" id="hist_res_single_pin" name="pin" placeholder="Enter PIN to save" required style="margin-bottom:0;">
+                </div>
+                {% endif %}
+
+                <div style="display:flex; gap:10px; align-items:center;">
+                    <button type="submit" class="btn-submit" style="padding:10px 16px; font-size:0.9rem;">Save Past Result</button>
+                    <button type="button" class="btn-delete-toggle" onclick="toggleOldResultsBox()">Cancel</button>
+                </div>
+            </form>
+
+            {% if historical_results %}
+            <div style="margin-top:14px; padding-top:10px; border-top:1px dashed var(--border); display:flex; justify-content:flex-end;">
+                <form method="POST" action="/results/historical/clear" style="display:flex; align-items:center; gap:6px;">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <input type="hidden" name="next_url" value="/?view=fixtures">
+                    {% if not is_secretary %}
+                        <input type="password" name="pin" class="delete-pin-input" placeholder="PIN to clear all" required>
+                    {% endif %}
+                    <button type="submit" class="btn-delete-confirm">Clear All Old Results</button>
+                </form>
+            </div>
+            {% endif %}
+        </div>
+        {% endif %}
 
         {% if is_secretary %}
         <div id="teamAddressesBox" class="upload-section {% if open_addresses %}active{% endif %}">
@@ -8284,27 +8774,241 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 </div>
 
                 {% if f.is_played %}
-                <div class="fixture-details-bar">
-                    <span>
-                        Aggregate Shots: <strong>Northwick {{ f.agg_home }} &ndash; {{ f.agg_away }} {{ f.opponent }}</strong>
-                        {% set diff = f.agg_home - f.agg_away %}
-                        <span style="font-weight: 700; color: {% if diff > 0 %}#166534{% elif diff < 0 %}#991b1b{% else %}#475569{% endif %};">
-                            ({% if diff > 0 %}+{% endif %}{{ diff }})
+                <div class="fixture-details-bar" style="flex-direction:column; align-items:flex-start; gap:6px;">
+                    <div style="display:flex; align-items:center; justify-content:space-between; width:100%; flex-wrap:wrap; gap:8px;">
+                        <span>
+                            <strong>Score:</strong> Northwick <strong>{{ f.agg_home }} &ndash; {{ f.agg_away }}</strong> {{ f.opponent }}
+                            {% set diff = f.agg_home - f.agg_away %}
+                            <span style="font-weight: 700; color: {% if diff > 0 %}#166534{% elif diff < 0 %}#991b1b{% else %}#475569{% endif %};">
+                                ({% if diff > 0 %}+{% endif %}{{ diff }})
+                            </span>
+                            &nbsp;&bull;&nbsp;
+                            Points: <strong>{{ f.hp_disp }} &ndash; {{ f.ap_disp }}</strong>
                         </span>
-                    </span>
+                    </div>
+                    {% if f.rink1_home is not none %}
+                    <div class="fixture-rinks-strip">
+                        <span class="fixture-rink-pill {% if f.rink1_home > f.rink1_away %}r-win{% elif f.rink1_away > f.rink1_home %}r-loss{% endif %}">R1: {{ f.rink1_home }}&ndash;{{ f.rink1_away }}</span>
+                        <span class="fixture-rink-pill {% if f.rink2_home > f.rink2_away %}r-win{% elif f.rink2_away > f.rink2_home %}r-loss{% endif %}">R2: {{ f.rink2_home }}&ndash;{{ f.rink2_away }}</span>
+                        <span class="fixture-rink-pill {% if f.rink3_home > f.rink3_away %}r-win{% elif f.rink3_away > f.rink3_home %}r-loss{% endif %}">R3: {{ f.rink3_home }}&ndash;{{ f.rink3_away }}</span>
+                        <span class="fixture-rink-pill {% if f.rink4_home > f.rink4_away %}r-win{% elif f.rink4_away > f.rink4_home %}r-loss{% endif %}">R4: {{ f.rink4_home }}&ndash;{{ f.rink4_away }}</span>
+                    </div>
+                    {% endif %}
                 </div>
                 {% endif %}
             </div>
             {% endfor %}
         {% endif %}
     </div>
+
+    {% if unlinked_matches %}
+    <div class="card">
+        <div class="card-header">
+            <h2 class="card-title">Additional Recorded Results ({{ unlinked_matches|length }})</h2>
+        </div>
+        {% for m in unlinked_matches %}
+        {% set h_pts = m.home_points %}
+        {% set a_pts = m.away_points %}
+        {% set m_venue = m.venue if m.venue else 'Home' %}
+        {% set m_type = m.match_type if m.match_type else 'NCL' %}
+        {% set agg_home = m.rink1_home + m.rink2_home + m.rink3_home + m.rink4_home %}
+        {% set agg_away = m.rink1_away + m.rink2_away + m.rink3_away + m.rink4_away %}
+        {% set agg_diff = agg_home - agg_away %}
+        <div class="match-item">
+            <div class="match-top">
+                <div>
+                    <div class="opponent-name">
+                        <span>Northwick BC vs {{ m.opponent }}</span>
+                        {% if m_type == 'NCL' %}
+                            <span class="badge badge-ncl">🏆 NCL League</span>
+                        {% else %}
+                            <span class="badge badge-friendly">🤝 Friendly</span>
+                        {% endif %}
+                        {% if m_venue == 'Home' %}
+                            <span class="badge badge-home">🏠 Home</span>
+                        {% else %}
+                            <span class="badge badge-away">🚌 Away</span>
+                        {% endif %}
+                    </div>
+                    <div class="match-meta">
+                        <span>📅 Date: <strong>{{ m.match_date }}</strong></span>
+                        <span>&bull;</span>
+                        <span>Venue: <strong>{% if m_venue == 'Home' %}At Home{% else %}Away (@ {{ m.opponent }}){% endif %}</strong></span>
+                    </div>
+                </div>
+                <div>
+                    {% if h_pts > a_pts %}
+                        <span class="outcome-badge outcome-win">WON &bull; {{ h_pts|int if h_pts % 1 == 0 else h_pts }} - {{ a_pts|int if a_pts % 1 == 0 else a_pts }}</span>
+                    {% elif a_pts > h_pts %}
+                        <span class="outcome-badge outcome-loss">LOST &bull; {{ h_pts|int if h_pts % 1 == 0 else h_pts }} - {{ a_pts|int if a_pts % 1 == 0 else a_pts }}</span>
+                    {% else %}
+                        <span class="outcome-badge outcome-draw">DRAW &bull; {{ h_pts|int if h_pts % 1 == 0 else h_pts }} - {{ a_pts|int if a_pts % 1 == 0 else a_pts }}</span>
+                    {% endif %}
+                </div>
+            </div>
+
+            <div class="aggregate-row">
+                <span class="agg-label">Aggregate Shots (All 4 Rinks):</span>
+                <span class="agg-score">
+                    Northwick <strong>{{ agg_home }}</strong> &ndash; <strong>{{ agg_away }}</strong> {{ m.opponent }}
+                    <span style="font-weight: 600; color: {% if agg_diff > 0 %}#166534{% elif agg_diff < 0 %}#991b1b{% else %}#475569{% endif %};">
+                        ({% if agg_diff > 0 %}+{% endif %}{{ agg_diff }})
+                    </span>
+                </span>
+            </div>
+
+            <div class="rinks-grid">
+                <div class="rink-card {% if m.rink1_home > m.rink1_away %}rink-win{% elif m.rink1_away > m.rink1_home %}rink-loss{% endif %}">
+                    <div class="rink-num">Rink 1</div>
+                    <div class="rink-score">{{ m.rink1_home }} &ndash; {{ m.rink1_away }}</div>
+                </div>
+                <div class="rink-card {% if m.rink2_home > m.rink2_away %}rink-win{% elif m.rink2_away > m.rink2_home %}rink-loss{% endif %}">
+                    <div class="rink-num">Rink 2</div>
+                    <div class="rink-score">{{ m.rink2_home }} &ndash; {{ m.rink2_away }}</div>
+                </div>
+                <div class="rink-card {% if m.rink3_home > m.rink3_away %}rink-win{% elif m.rink3_away > m.rink3_home %}rink-loss{% endif %}">
+                    <div class="rink-num">Rink 3</div>
+                    <div class="rink-score">{{ m.rink3_home }} &ndash; {{ m.rink3_away }}</div>
+                </div>
+                <div class="rink-card {% if m.rink4_home > m.rink4_away %}rink-win{% elif m.rink4_away > m.rink4_home %}rink-loss{% endif %}">
+                    <div class="rink-num">Rink 4</div>
+                    <div class="rink-score">{{ m.rink4_home }} &ndash; {{ m.rink4_away }}</div>
+                </div>
+            </div>
+
+            {% if is_secretary %}
+            <div class="match-actions">
+                <button type="button" class="btn-delete-toggle" onclick="toggleDelete('{{ m.id }}')">
+                    🗑️ Delete Match...
+                </button>
+            </div>
+            <form id="delete-form-{{ m.id }}" class="delete-form" method="POST" action="/delete/{{ m.id }}">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <button type="submit" class="btn-delete-confirm">Confirm Delete</button>
+                <button type="button" class="btn-delete-toggle" onclick="toggleDelete('{{ m.id }}')" style="color: #64748b;">Cancel</button>
+            </form>
+            {% endif %}
+        </div>
+        {% endfor %}
+    </div>
+    {% endif %}
+
+    {% if historical_results %}
+    <div class="card">
+        <div class="card-header">
+            <h2 class="card-title">Loaded Past Results ({{ historical_results|length }})</h2>
+        </div>
+        {% for h in historical_results %}
+        <div class="h2h-row">
+            <div>
+                <div style="font-weight:700; font-size:0.95rem; color:var(--text); display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                    <span>vs {{ h.opponent }}</span>
+                    {% if h.venue == 'Home' %}
+                        <span class="badge badge-home">Home</span>
+                    {% else %}
+                        <span class="badge badge-away">Away</span>
+                    {% endif %}
+                    {% if h.match_type == 'NCL' %}
+                        <span class="badge badge-ncl">NCL</span>
+                    {% else %}
+                        <span class="badge badge-friendly">{{ h.match_type }}</span>
+                    {% endif %}
+                </div>
+                <div style="font-size:0.85rem; color:var(--muted); margin-top:4px;">
+                    <span>📅 {{ h.match_date }}</span>
+                    {% if h.northwick_shots is not none and h.opponent_shots is not none %}
+                        &bull; Shots: <strong style="color:var(--text);">Northwick {{ h.northwick_shots }} &ndash; {{ h.opponent_shots }} {{ h.opponent }}</strong>
+                        {% if h.shot_diff is not none %}
+                            <span style="font-weight:700; color:{% if h.shot_diff > 0 %}#166534{% elif h.shot_diff < 0 %}#991b1b{% else %}#475569{% endif %};">
+                                ({% if h.shot_diff > 0 %}+{% endif %}{{ h.shot_diff }})
+                            </span>
+                        {% endif %}
+                    {% endif %}
+                    {% if h.nw_pts_disp != '' and h.opp_pts_disp != '' %}
+                        &bull; Points: <strong style="color:var(--text);">{{ h.nw_pts_disp }} &ndash; {{ h.opp_pts_disp }}</strong>
+                    {% endif %}
+                    {% if h.notes %}
+                        <div style="margin-top:2px; font-style:italic;">{{ h.notes }}</div>
+                    {% endif %}
+                </div>
+            </div>
+            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                <span class="outcome-badge {{ h.result_class }}">{{ h.outcome }}</span>
+                {% if is_secretary %}
+                <button type="button" class="btn-delete-toggle" onclick="toggleDelete('hist-{{ h.id }}')">🗑️</button>
+                {% endif %}
+            </div>
+            {% if is_secretary %}
+            <form id="delete-form-hist-{{ h.id }}" class="delete-form" method="POST" action="/results/historical/{{ h.id }}/delete" style="width:100%;">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="next_url" value="/?view=fixtures">
+                <button type="submit" class="btn-delete-confirm">Confirm Delete</button>
+                <button type="button" class="btn-delete-toggle" onclick="toggleDelete('hist-{{ h.id }}')" style="color:#64748b;">Cancel</button>
+            </form>
+            {% endif %}
+        </div>
+        {% endfor %}
+    </div>
+    {% endif %}
+
+    {% if archived_matches %}
+    <div class="card">
+        <div class="card-header">
+            <h2 class="card-title">Archived Season Results ({{ archived_matches|length }})</h2>
+            <span style="font-size:0.8rem; color:var(--muted);">Automatically included in Previous Results on every fixture</span>
+        </div>
+        {% for m in archived_matches %}
+        {% set h_pts = m.home_points %}
+        {% set a_pts = m.away_points %}
+        {% set m_venue = m.venue if m.venue else 'Home' %}
+        {% set m_type = m.match_type if m.match_type else 'NCL' %}
+        {% set agg_home = m.rink1_home + m.rink2_home + m.rink3_home + m.rink4_home %}
+        {% set agg_away = m.rink1_away + m.rink2_away + m.rink3_away + m.rink4_away %}
+        {% set agg_diff = agg_home - agg_away %}
+        <div class="h2h-row">
+            <div>
+                <div style="font-weight:700; font-size:0.95rem; color:var(--text); display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                    <span>vs {{ m.opponent }}</span>
+                    {% if m_venue == 'Home' %}
+                        <span class="badge badge-home">Home</span>
+                    {% else %}
+                        <span class="badge badge-away">Away</span>
+                    {% endif %}
+                    {% if m_type == 'NCL' %}
+                        <span class="badge badge-ncl">NCL</span>
+                    {% else %}
+                        <span class="badge badge-friendly">{{ m_type }}</span>
+                    {% endif %}
+                </div>
+                <div style="font-size:0.85rem; color:var(--muted); margin-top:4px;">
+                    <span>📅 {{ m.match_date }}</span>
+                    &bull; Shots: <strong style="color:var(--text);">Northwick {{ agg_home }} &ndash; {{ agg_away }} {{ m.opponent }}</strong>
+                    <span style="font-weight:700; color:{% if agg_diff > 0 %}#166534{% elif agg_diff < 0 %}#991b1b{% else %}#475569{% endif %};">
+                        ({% if agg_diff > 0 %}+{% endif %}{{ agg_diff }})
+                    </span>
+                    &bull; Points: <strong style="color:var(--text);">{{ h_pts|int if h_pts % 1 == 0 else h_pts }} &ndash; {{ a_pts|int if a_pts % 1 == 0 else a_pts }}</strong>
+                </div>
+            </div>
+            <div>
+                {% if h_pts > a_pts %}
+                    <span class="outcome-badge outcome-win">WON</span>
+                {% elif a_pts > h_pts %}
+                    <span class="outcome-badge outcome-loss">LOST</span>
+                {% else %}
+                    <span class="outcome-badge outcome-draw">DRAW</span>
+                {% endif %}
+            </div>
+        </div>
+        {% endfor %}
+    </div>
+    {% endif %}
     {% endif %}
 
     <!-- ========================================== -->
     <!-- VIEW 1B: FIXTURE / MATCH DETAILS PAGE      -->
     <!-- ========================================== -->
     {% if active_view == 'fixture_detail' and fixture_detail %}
-    <a href="/?view=fixtures" class="detail-back-link">&larr; Back to Fixtures</a>
+    <a href="/?view=fixtures" class="detail-back-link">&larr; Back to Fixtures &amp; Results</a>
 
     <div class="card">
         <div class="card-header" style="align-items:flex-start;">
@@ -8578,7 +9282,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                         📝 Record Match Score
                     </a>
                 {% else %}
-                    <a href="/?view=results" class="btn-action btn-view-scorecard">All Match Results</a>
+                    <a href="/?view=fixtures" class="btn-action btn-view-scorecard">All Fixtures &amp; Results</a>
                 {% endif %}
             {% endif %}
             {% if can_access_calendar %}
@@ -8863,358 +9567,299 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     {% endif %}
 
     <!-- ========================================== -->
-    <!-- VIEW 2: RESULTS HISTORY                    -->
+    <!-- VIEW 2A: SECRETARY MODE PAGE (HUB)         -->
     <!-- ========================================== -->
-    {% if active_view == 'results' %}
-    <div class="card">
-        <div class="card-header">
-            <h2 class="card-title">Match Results</h2>
-            <button type="button" class="upload-toggle-btn" onclick="toggleOldResultsBox()">
-                📥 Load Old Results
-            </button>
-        </div>
-
-        <div id="oldResultsBox" class="upload-section {% if open_import_old %}active{% endif %}">
-            <h3 style="margin-top:0; font-size:1rem; color:#0369a1; display:flex; align-items:center; gap:6px;">
-                <span>📥</span> Load Old / Past Season Results
-            </h3>
-            <p style="font-size:0.84rem; color:var(--muted); margin:0 0 12px;">
-                Loaded old results appear in the head-to-head history box on every Match Details page without changing current-season Score Tracker stats.
-            </p>
-            <div class="import-mode-tabs">
-                <button type="button" id="tabOldBulk" class="import-mode-btn active" onclick="switchOldResultsTab('bulk')">Upload CSV / Paste List</button>
-                <button type="button" id="tabOldSingle" class="import-mode-btn" onclick="switchOldResultsTab('single')">Add One Past Result</button>
+    {% if active_view == 'secretary' and is_secretary %}
+    <div class="card" style="border-top: 4px solid var(--primary);">
+        <div class="card-header" style="align-items:flex-start;">
+            <div>
+                <h2 class="card-title" style="font-size:1.3rem;">🛡️ Secretary Mode &mdash; {{ active_season_year }} Season</h2>
+                <p style="margin:4px 0 0; font-size:0.86rem; color:var(--muted);">
+                    Manage fixtures, scores, club secretaries, calendar invites, and season reports in one place.
+                </p>
             </div>
-
-            <form id="oldBulkForm" method="POST" action="/results/import_historical" enctype="multipart/form-data">
-                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                <input type="hidden" name="import_mode" value="bulk">
-                <input type="hidden" name="next_url" value="/?view=results">
-
-                <div class="sample-format-box">
-                    <strong>Format:</strong> Date, Opponent, Venue (Home/Away), Competition (NCL/Friendly/Club), Northwick Shots, Opponent Shots, [NW Pts, Opp Pts], [Notes]<br>
-                    <em>Examples:</em><br>
-                    2026-06-14, Broadway, Away, NCL, 74, 68, 8, 2<br>
-                    12/07/2025, Overbury, Home, Friendly, 62-71<br>
-                    2025-05-22, Chipping Campden, Home, NCL, 80, 64, 10, 0, Great evening
-                </div>
-
-                <label for="hist_file_res">Select Results File (.csv, .txt)</label>
-                <input type="file" id="hist_file_res" name="historical_file" accept=".csv,.txt" style="margin-bottom:10px;">
-
-                <label for="hist_text_res">Or Paste Past Result Lines</label>
-                <textarea id="hist_text_res" name="historical_text" rows="5" placeholder="2026-06-14, Broadway, Away, NCL, 74, 68, 8, 2&#10;12/07/2025, Overbury, Home, Friendly, 62-71"></textarea>
-
-                {% if not is_secretary %}
-                <div class="pin-wrapper" style="margin-top:0; margin-bottom:12px;">
-                    <label for="hist_res_bulk_pin">Club PIN / Secretary Passcode</label>
-                    <input type="password" id="hist_res_bulk_pin" name="pin" placeholder="Enter PIN to import" required style="margin-bottom:0;">
-                </div>
+            <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+                {% if cal_data.counts.pending > 0 %}
+                    <a href="/?view=calendar" class="badge" style="background:#f59e0b; color:#fff; text-decoration:none; padding:5px 10px;">⏳ {{ cal_data.counts.pending }} Pending Request{{ '' if cal_data.counts.pending == 1 else 's' }}</a>
                 {% endif %}
-
-                <div style="display:flex; gap:10px; align-items:center;">
-                    <button type="submit" class="btn-submit" style="padding:10px 16px; font-size:0.9rem;">📥 Import Old Results</button>
-                    <button type="button" class="btn-delete-toggle" onclick="toggleOldResultsBox()">Cancel</button>
-                </div>
-            </form>
-
-            <form id="oldSingleForm" method="POST" action="/results/import_historical" style="display:none;">
-                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                <input type="hidden" name="import_mode" value="single">
-                <input type="hidden" name="next_url" value="/?view=results">
-
-                <div class="form-grid-2">
-                    <div>
-                        <label for="res_hist_date">Match Date</label>
-                        <input type="date" id="res_hist_date" name="match_date" required>
-                    </div>
-                    <div>
-                        <label for="res_hist_opp">Opposing Club</label>
-                        <input type="text" id="res_hist_opp" name="opponent" list="knownClubsList" placeholder="e.g. Broadway" required maxlength="120">
-                    </div>
-                </div>
-                <div class="form-grid-2">
-                    <div>
-                        <label for="res_hist_venue">Venue</label>
-                        <select id="res_hist_venue" name="venue">
-                            <option value="Home">Home</option>
-                            <option value="Away">Away</option>
-                        </select>
-                    </div>
-                    <div>
-                        <label for="res_hist_type">Competition</label>
-                        <select id="res_hist_type" name="match_type">
-                            <option value="NCL">NCL</option>
-                            <option value="Friendly">Friendly</option>
-                            <option value="Club Event">Club Event</option>
-                        </select>
-                    </div>
-                </div>
-                <div class="form-grid-2">
-                    <div>
-                        <label for="res_hist_nws">Northwick Shots</label>
-                        <input type="number" id="res_hist_nws" name="northwick_shots" min="0" max="500" placeholder="e.g. 74">
-                    </div>
-                    <div>
-                        <label for="res_hist_ops">Opponent Shots</label>
-                        <input type="number" id="res_hist_ops" name="opponent_shots" min="0" max="500" placeholder="e.g. 68">
-                    </div>
-                </div>
-                <div class="form-grid-2">
-                    <div>
-                        <label for="res_hist_nwp">Northwick Points (optional)</label>
-                        <input type="number" step="0.5" id="res_hist_nwp" name="northwick_points" min="0" max="100" placeholder="e.g. 8">
-                    </div>
-                    <div>
-                        <label for="res_hist_opp_p">Opponent Points (optional)</label>
-                        <input type="number" step="0.5" id="res_hist_opp_p" name="opponent_points" min="0" max="100" placeholder="e.g. 2">
-                    </div>
-                </div>
-                <div>
-                    <label for="res_hist_notes">Notes (optional)</label>
-                    <input type="text" id="res_hist_notes" name="notes" maxlength="300" placeholder="Optional match note">
-                </div>
-
-                {% if not is_secretary %}
-                <div class="pin-wrapper" style="margin-top:0; margin-bottom:12px;">
-                    <label for="hist_res_single_pin">Club PIN / Secretary Passcode</label>
-                    <input type="password" id="hist_res_single_pin" name="pin" placeholder="Enter PIN to save" required style="margin-bottom:0;">
-                </div>
-                {% endif %}
-
-                <div style="display:flex; gap:10px; align-items:center;">
-                    <button type="submit" class="btn-submit" style="padding:10px 16px; font-size:0.9rem;">Save Past Result</button>
-                    <button type="button" class="btn-delete-toggle" onclick="toggleOldResultsBox()">Cancel</button>
-                </div>
-            </form>
-
-            {% if historical_results %}
-            <div style="margin-top:14px; padding-top:10px; border-top:1px dashed var(--border); display:flex; justify-content:flex-end;">
-                <form method="POST" action="/results/historical/clear" style="display:flex; align-items:center; gap:6px;">
+                <form method="POST" action="/secretary/logout" style="margin:0;">
                     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                    <input type="hidden" name="next_url" value="/?view=results">
-                    {% if not is_secretary %}
-                        <input type="password" name="pin" class="delete-pin-input" placeholder="PIN to clear all" required>
-                    {% endif %}
-                    <button type="submit" class="btn-delete-confirm">Clear All Old Results</button>
+                    <button type="submit" class="btn-action btn-danger">Sign Out</button>
                 </form>
             </div>
-            {% endif %}
         </div>
 
-        {% if not matches %}
-            <div class="empty-state">
-                <div class="empty-icon">📋</div>
-                <div style="font-weight: 600; font-size: 1rem; color: var(--text);">No matches recorded {% if current_filter != 'all' %}for this filter{% endif %}</div>
-                <div style="font-size: 0.82rem; margin-top: 4px; margin-bottom: 14px;">
-                    Use the 'Record Score' tab to enter scorecards for played matches.
+        <div class="sec-hub-grid">
+            <a href="/?view=record" class="sec-hub-tile">
+                <div class="sec-hub-tile-top">
+                    <span class="sec-hub-tile-icon">📝</span>
+                    <span class="badge badge-home">Scores</span>
                 </div>
-                <a href="/?view=record" class="btn-action btn-record-score" style="display: inline-flex;">
-                    📝 Record Match Score Now
-                </a>
-            </div>
-        {% endif %}
+                <div class="sec-hub-tile-title">Record Score</div>
+                <div class="sec-hub-tile-desc">Enter rink scores and points for played NCL and Friendly matches.</div>
+            </a>
 
-        {% for m in matches %}
-        {% set h_pts = m.home_points %}
-        {% set a_pts = m.away_points %}
-        {% set m_venue = m.venue if m.venue else 'Home' %}
-        {% set m_type = m.match_type if m.match_type else 'NCL' %}
-        {% set agg_home = m.rink1_home + m.rink2_home + m.rink3_home + m.rink4_home %}
-        {% set agg_away = m.rink1_away + m.rink2_away + m.rink3_away + m.rink4_away %}
-        {% set agg_diff = agg_home - agg_away %}
-        <div class="match-item">
-            <div class="match-top">
+            <a href="/?view=unconfirmed" class="sec-hub-tile {% if unconfirmed_fixtures or clubs_without_fixtures or cal_data.counts.pending > 0 %}sec-hub-tile-highlight{% endif %}">
+                <div class="sec-hub-tile-top">
+                    <span class="sec-hub-tile-icon">⚠️</span>
+                    <div style="display:flex; gap:4px; flex-wrap:wrap; justify-content:flex-end;">
+                        <span class="badge" style="background:#fef3c7; color:#92400e;">{{ unconfirmed_fixtures|length }} Unconfirmed</span>
+                        <span class="badge" style="background:#f1f5f9; color:#334155;">{{ clubs_without_fixtures|length }} No Fixture</span>
+                    </div>
+                </div>
+                <div class="sec-hub-tile-title">Unconfirmed &amp; No Fixture</div>
+                <div class="sec-hub-tile-desc">View fixtures not yet confirmed, pending requests, and clubs with no fixture booked.</div>
+            </a>
+
+            <a href="/?view=calendar" class="sec-hub-tile">
+                <div class="sec-hub-tile-top">
+                    <span class="sec-hub-tile-icon">🗓️</span>
+                    {% if cal_data.counts.pending > 0 %}
+                        <span class="badge" style="background:#f59e0b; color:#fff;">{{ cal_data.counts.pending }} Pending</span>
+                    {% else %}
+                        <span class="badge badge-ncl">{{ active_season_year }}</span>
+                    {% endif %}
+                </div>
+                <div class="sec-hub-tile-title">{{ active_season_year }} Calendar</div>
+                <div class="sec-hub-tile-desc">Manage date availability, approve visiting club requests, and add events.</div>
+            </a>
+
+            <a href="/?view=secretaries" class="sec-hub-tile">
+                <div class="sec-hub-tile-top">
+                    <span class="sec-hub-tile-icon">📇</span>
+                    <span class="badge badge-away">{{ secretaries_filled_count }}/{{ club_secretaries|length }} Saved</span>
+                </div>
+                <div class="sec-hub-tile-title">Club Fixture Secretaries</div>
+                <div class="sec-hub-tile-desc">Maintain opposing club contacts, ground addresses, notes, and draft invitation emails.</div>
+            </a>
+
+            <button type="button" class="sec-hub-tile" onclick="openModal('summaryModal')">
+                <div class="sec-hub-tile-top">
+                    <span class="sec-hub-tile-icon">📋</span>
+                    <span class="badge badge-friendly">Reports &amp; CSV</span>
+                </div>
+                <div class="sec-hub-tile-title">Fixture Summary</div>
+                <div class="sec-hub-tile-desc">View fixtures by Date or Club Name, copy text to clipboard, or download .csv.</div>
+            </button>
+
+            <button type="button" class="sec-hub-tile" onclick="openModal('inviteShareModal')">
+                <div class="sec-hub-tile-top">
+                    <span class="sec-hub-tile-icon">🔗</span>
+                    <span class="badge badge-club">Invite Link</span>
+                </div>
+                <div class="sec-hub-tile-title">Share {{ active_season_year }} Calendar</div>
+                <div class="sec-hub-tile-desc">Copy or rotate the private availability link for visiting Fixtures Secretaries.</div>
+            </button>
+
+            <button type="button" class="sec-hub-tile" onclick="openNewsEditor()">
+                <div class="sec-hub-tile-top">
+                    <span class="sec-hub-tile-icon">📰</span>
+                    <span class="badge badge-home">Home Page</span>
+                </div>
+                <div class="sec-hub-tile-title">+ Add Club News</div>
+                <div class="sec-hub-tile-desc">Publish announcements, club results, or social updates to the home page.</div>
+            </button>
+
+            <a href="/calendar/export.ics" class="sec-hub-tile">
+                <div class="sec-hub-tile-top">
+                    <span class="sec-hub-tile-icon">📆</span>
+                    <span class="badge" style="background:#f1f5f9; color:#334155;">.ics Export</span>
+                </div>
+                <div class="sec-hub-tile-title">Download .ics Calendar</div>
+                <div class="sec-hub-tile-desc">Export confirmed {{ active_season_year }} fixtures for Outlook, Apple, or Google Calendar.</div>
+            </a>
+        </div>
+
+        <div class="sec-hub-footer-bar">
+            <div style="font-size:0.82rem; color:var(--muted);">
+                End-of-season rollover and archival tools are kept separate from day-to-day options.
+            </div>
+            <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+                <a href="/?view=danger" class="btn-action" style="background:#fef2f2; color:#991b1b; border:1px solid #fecaca;">⚠️ Danger Area</a>
+            </div>
+        </div>
+    </div>
+    {% endif %}
+
+    <!-- ========================================== -->
+    <!-- VIEW 2B: UNCONFIRMED & NO FIXTURE REPORT   -->
+    <!-- ========================================== -->
+    {% if active_view == 'unconfirmed' and is_secretary %}
+    <a href="/?view=secretary" class="detail-back-link">&larr; Back to Secretary Mode</a>
+
+    <div class="unconfirmed-kpi-grid">
+        <div class="unconfirmed-kpi" style="border-top: 3px solid #f59e0b;">
+            <div class="unconfirmed-kpi-val" style="color:#b45309;">{{ unconfirmed_fixtures|length }}</div>
+            <div class="unconfirmed-kpi-lbl">Unconfirmed Fixtures</div>
+        </div>
+        <div class="unconfirmed-kpi" style="border-top: 3px solid #2563eb;">
+            <div class="unconfirmed-kpi-val" style="color:#1d4ed8;">{{ cal_data.pending_requests|length }}</div>
+            <div class="unconfirmed-kpi-lbl">Pending Calendar Requests</div>
+        </div>
+        <div class="unconfirmed-kpi" style="border-top: 3px solid #64748b;">
+            <div class="unconfirmed-kpi-val" style="color:var(--text);">{{ clubs_without_fixtures|length }}</div>
+            <div class="unconfirmed-kpi-lbl">Clubs With No Fixture</div>
+        </div>
+    </div>
+
+    <div class="card">
+        <div class="card-header">
+            <div>
+                <h2 class="card-title">⏳ Fixtures Not Confirmed ({{ unconfirmed_fixtures|length }})</h2>
+                <p style="margin:4px 0 0; font-size:0.84rem; color:var(--muted);">
+                    Scheduled {{ active_season_year }} matches currently marked as <strong>In Progress</strong> rather than <strong>Confirmed</strong>.
+                </p>
+            </div>
+            <a href="/?view=calendar" class="btn-action btn-dark">🗓️ Open Calendar</a>
+        </div>
+
+        {% if unconfirmed_fixtures %}
+            {% for f in unconfirmed_fixtures %}
+            <div class="unconfirmed-item">
                 <div>
-                    <div class="opponent-name">
-                        <span>Northwick BC vs {{ m.opponent }}</span>
-                        {% if m_type == 'NCL' %}
-                            <span class="badge badge-ncl">🏆 NCL League</span>
+                    <div style="font-size:0.82rem; color:var(--muted); font-weight:600; display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                        <span>📅 {{ f.pretty_date }}</span>
+                        {% if f.start_time %}<span>&bull; 🕒 {{ f.start_time }}</span>{% endif %}
+                        {% if f.bowling_format %}<span>&bull; 🎳 {{ f.bowling_format }}</span>{% endif %}
+                    </div>
+                    <div style="font-size:1.02rem; font-weight:800; color:var(--text); margin-top:4px; display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                        <a href="/fixture/{{ f.fixture_id }}" class="fixture-title-link">{{ f.opponent }}</a>
+                        {% if f.match_type == 'NCL' %}
+                            <span class="badge badge-ncl">🏆 NCL</span>
                         {% else %}
                             <span class="badge badge-friendly">🤝 Friendly</span>
                         {% endif %}
-                        {% if m_venue == 'Home' %}
-                            <span class="badge badge-home">🏠 Home</span>
+                        {% if f.venue == 'Home' %}
+                            <span class="badge badge-home">Home</span>
                         {% else %}
-                            <span class="badge badge-away">🚌 Away</span>
+                            <span class="badge badge-away">Away</span>
                         {% endif %}
-                    </div>
-                    <div class="match-meta">
-                        <span>📅 Date: <strong>{{ m.match_date }}</strong></span>
-                        <span>&bull;</span>
-                        <span>Venue: <strong>{% if m_venue == 'Home' %}Home (Northwick Green){% else %}Away (@ {{ m.opponent }}){% endif %}</strong></span>
+                        <span class="badge" style="background:#fef3c7; color:#92400e;">⏳ {{ f.fixture_status }}</span>
                     </div>
                 </div>
+                <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                    <form method="POST" action="/fixture/{{ f.fixture_id }}/status" style="margin:0;">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                        <input type="hidden" name="fixture_status" value="Confirmed">
+                        <input type="hidden" name="next_url" value="/?view=unconfirmed">
+                        <button type="submit" class="btn-action btn-primary">✅ Mark Confirmed</button>
+                    </form>
+                    <a href="/fixture/{{ f.fixture_id }}" class="btn-action btn-view-scorecard">Details &rarr;</a>
+                </div>
+            </div>
+            {% endfor %}
+        {% else %}
+            <div class="empty-state" style="padding:26px 14px;">
+                <div style="font-size:1.8rem; margin-bottom:6px;">✅</div>
+                <div style="font-weight:700; color:#166534;">All scheduled {{ active_season_year }} fixtures are confirmed!</div>
+            </div>
+        {% endif %}
+
+        {% if cal_data.pending_requests %}
+        <div style="margin-top:18px; padding-top:16px; border-top:1px dashed var(--border);">
+            <h3 style="margin:0 0 10px; font-size:0.98rem; color:#92400e;">📩 Pending Visiting Club Calendar Requests ({{ cal_data.pending_requests|length }})</h3>
+            {% for req in cal_data.pending_requests %}
+            <div class="unconfirmed-item" style="border-left-color:#2563eb; background:#f8fafc;">
                 <div>
-                    {% if h_pts > a_pts %}
-                        <span class="outcome-badge outcome-win">WIN &bull; {{ h_pts|int if h_pts % 1 == 0 else h_pts }} - {{ a_pts|int if a_pts % 1 == 0 else a_pts }}</span>
-                    {% elif a_pts > h_pts %}
-                        <span class="outcome-badge outcome-loss">LOSS &bull; {{ h_pts|int if h_pts % 1 == 0 else h_pts }} - {{ a_pts|int if a_pts % 1 == 0 else a_pts }}</span>
-                    {% else %}
-                        <span class="outcome-badge outcome-draw">DRAW &bull; {{ h_pts|int if h_pts % 1 == 0 else h_pts }} - {{ a_pts|int if a_pts % 1 == 0 else a_pts }}</span>
-                    {% endif %}
+                    <div style="font-size:0.96rem; font-weight:800; color:var(--text);">
+                        {{ req.visiting_club }} &mdash; <span style="color:var(--primary);">{{ req.pretty_date }}</span>{% if req.proposed_time %} &bull; 🕒 {{ req.proposed_time }}{% endif %}
+                    </div>
+                    <div style="font-size:0.8rem; color:var(--muted); margin-top:2px;">
+                        Venue: <strong>{{ req.preferred_venue }}</strong>{% if req.bowling_format %} &bull; Format: <strong>{{ req.bowling_format }}</strong>{% endif %}{% if req.contact_name %} &bull; Contact: {{ req.contact_name }}{% endif %}
+                    </div>
                 </div>
+                <a href="/?view=calendar" class="btn-action btn-primary">Review on Calendar &rarr;</a>
             </div>
-
-            <div class="aggregate-row">
-                <span class="agg-label">Aggregate Shots (All 4 Rinks):</span>
-                <span class="agg-score">
-                    Northwick <strong>{{ agg_home }}</strong> &ndash; <strong>{{ agg_away }}</strong> {{ m.opponent }}
-                    <span style="font-weight: 600; color: {% if agg_diff > 0 %}#166534{% elif agg_diff < 0 %}#991b1b{% else %}#475569{% endif %};">
-                        ({% if agg_diff > 0 %}+{% endif %}{{ agg_diff }})
-                    </span>
-                </span>
-            </div>
-
-            <div class="rinks-grid">
-                <div class="rink-card {% if m.rink1_home > m.rink1_away %}rink-win{% elif m.rink1_away > m.rink1_home %}rink-loss{% endif %}">
-                    <div class="rink-num">Rink 1</div>
-                    <div class="rink-score">{{ m.rink1_home }} &ndash; {{ m.rink1_away }}</div>
-                </div>
-                <div class="rink-card {% if m.rink2_home > m.rink2_away %}rink-win{% elif m.rink2_away > m.rink2_home %}rink-loss{% endif %}">
-                    <div class="rink-num">Rink 2</div>
-                    <div class="rink-score">{{ m.rink2_home }} &ndash; {{ m.rink2_away }}</div>
-                </div>
-                <div class="rink-card {% if m.rink3_home > m.rink3_away %}rink-win{% elif m.rink3_away > m.rink3_home %}rink-loss{% endif %}">
-                    <div class="rink-num">Rink 3</div>
-                    <div class="rink-score">{{ m.rink3_home }} &ndash; {{ m.rink3_away }}</div>
-                </div>
-                <div class="rink-card {% if m.rink4_home > m.rink4_away %}rink-win{% elif m.rink4_away > m.rink4_home %}rink-loss{% endif %}">
-                    <div class="rink-num">Rink 4</div>
-                    <div class="rink-score">{{ m.rink4_home }} &ndash; {{ m.rink4_away }}</div>
-                </div>
-            </div>
-
-            <div class="match-actions">
-                <button type="button" class="btn-delete-toggle" onclick="toggleDelete('{{ m.id }}')">
-                    🗑️ Delete Match...
-                </button>
-            </div>
-            <form id="delete-form-{{ m.id }}" class="delete-form" method="POST" action="/delete/{{ m.id }}">
-                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                {% if not is_secretary %}
-                    <input type="password" name="pin" class="delete-pin-input" placeholder="Club PIN" required>
-                {% endif %}
-                <button type="submit" class="btn-delete-confirm">Confirm Delete</button>
-                <button type="button" class="btn-delete-toggle" onclick="toggleDelete('{{ m.id }}')" style="color: #64748b;">Cancel</button>
-            </form>
+            {% endfor %}
         </div>
-        {% endfor %}
+        {% endif %}
     </div>
 
-    {% if historical_results %}
     <div class="card">
         <div class="card-header">
-            <h2 class="card-title">Loaded Past Results ({{ historical_results|length }})</h2>
-        </div>
-        {% for h in historical_results %}
-        <div class="h2h-row">
             <div>
-                <div style="font-weight:700; font-size:0.95rem; color:var(--text); display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
-                    <span>vs {{ h.opponent }}</span>
-                    {% if h.venue == 'Home' %}
-                        <span class="badge badge-home">Home</span>
-                    {% else %}
-                        <span class="badge badge-away">Away</span>
-                    {% endif %}
-                    {% if h.match_type == 'NCL' %}
-                        <span class="badge badge-ncl">NCL</span>
-                    {% else %}
-                        <span class="badge badge-friendly">{{ h.match_type }}</span>
-                    {% endif %}
-                </div>
-                <div style="font-size:0.85rem; color:var(--muted); margin-top:4px;">
-                    <span>📅 {{ h.match_date }}</span>
-                    {% if h.northwick_shots is not none and h.opponent_shots is not none %}
-                        &bull; Shots: <strong style="color:var(--text);">Northwick {{ h.northwick_shots }} &ndash; {{ h.opponent_shots }} {{ h.opponent }}</strong>
-                        {% if h.shot_diff is not none %}
-                            <span style="font-weight:700; color:{% if h.shot_diff > 0 %}#166534{% elif h.shot_diff < 0 %}#991b1b{% else %}#475569{% endif %};">
-                                ({% if h.shot_diff > 0 %}+{% endif %}{{ h.shot_diff }})
-                            </span>
-                        {% endif %}
-                    {% endif %}
-                    {% if h.nw_pts_disp != '' and h.opp_pts_disp != '' %}
-                        &bull; Points: <strong style="color:var(--text);">{{ h.nw_pts_disp }} &ndash; {{ h.opp_pts_disp }}</strong>
-                    {% endif %}
-                    {% if h.notes %}
-                        <div style="margin-top:2px; font-style:italic;">{{ h.notes }}</div>
-                    {% endif %}
-                </div>
+                <h2 class="card-title">📋 Clubs With No Fixture ({{ clubs_without_fixtures|length }})</h2>
+                <p style="margin:4px 0 0; font-size:0.84rem; color:var(--muted);">
+                    Known clubs that do not yet have any fixture scheduled in {{ active_season_year }}.
+                </p>
             </div>
-            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-                <span class="outcome-badge {{ h.result_class }}">{{ h.outcome }}</span>
-                <button type="button" class="btn-delete-toggle" onclick="toggleDelete('hist-{{ h.id }}')">🗑️</button>
-            </div>
-            <form id="delete-form-hist-{{ h.id }}" class="delete-form" method="POST" action="/results/historical/{{ h.id }}/delete" style="width:100%;">
-                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                <input type="hidden" name="next_url" value="/?view=results">
-                {% if not is_secretary %}
-                    <input type="password" name="pin" class="delete-pin-input" placeholder="Club PIN" required>
-                {% endif %}
-                <button type="submit" class="btn-delete-confirm">Confirm Delete</button>
-                <button type="button" class="btn-delete-toggle" onclick="toggleDelete('hist-{{ h.id }}')" style="color:#64748b;">Cancel</button>
-            </form>
+            {% if clubs_without_fixtures %}
+            <input type="search" id="unbookedClubSearch" placeholder="Filter clubs..." oninput="filterUnbookedClubsTable(this.value)" style="width:200px; margin-bottom:0; padding:7px 10px; font-size:0.84rem;">
+            {% endif %}
         </div>
-        {% endfor %}
+
+        {% if clubs_without_fixtures %}
+        <div class="sec-table-wrap">
+            <table class="sec-table" id="unbookedClubsTable">
+                <thead>
+                    <tr>
+                        <th>Club</th>
+                        <th>Fixture Secretary</th>
+                        <th>Contact</th>
+                        <th style="text-align:right;">Actions</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for c in clubs_without_fixtures %}
+                    <tr class="unbooked-club-row" data-search="{{ (c.club_name ~ ' ' ~ c.contact_name ~ ' ' ~ c.contact_email ~ ' ' ~ c.contact_phone)|lower }}">
+                        <td>
+                            <strong>{{ c.club_name }}</strong>
+                            {% if c.pending_date %}
+                            <div style="margin-top:3px;">
+                                <span class="badge" style="background:#fef3c7; color:#92400e;">⏳ Pending Request: {{ c.pending_date }}</span>
+                            </div>
+                            {% endif %}
+                        </td>
+                        <td>
+                            {% if c.contact_name %}
+                                {{ c.contact_name }}
+                            {% else %}
+                                <span style="color:#94a3b8; font-style:italic;">Not set</span>
+                            {% endif %}
+                        </td>
+                        <td style="font-size:0.82rem;">
+                            {% if c.contact_email %}
+                                <div><a href="mailto:{{ c.contact_email }}" class="sec-contact-link">{{ c.contact_email }}</a></div>
+                            {% endif %}
+                            {% if c.contact_phone %}
+                                <div><a href="tel:{{ c.contact_phone }}" class="sec-contact-link">{{ c.contact_phone }}</a></div>
+                            {% endif %}
+                            {% if not c.contact_email and not c.contact_phone %}
+                                <span style="color:#94a3b8;">&mdash;</span>
+                            {% endif %}
+                        </td>
+                        <td style="text-align:right; white-space:nowrap;">
+                            <button type="button" class="btn-action btn-primary"
+                                data-club="{{ c.club_name }}"
+                                data-name="{{ c.contact_name }}"
+                                data-email="{{ c.contact_email }}"
+                                onclick="openDraftEmailModal(this)"
+                                title="Draft fixture invitation email">
+                                ✉️ Draft Email
+                            </button>
+                            <a href="/?view=secretaries" class="btn-action btn-neutral">📇 Directory</a>
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% else %}
+            <div class="empty-state" style="padding:26px 14px;">
+                <div style="font-size:1.8rem; margin-bottom:6px;">🎉</div>
+                <div style="font-weight:700; color:#166534;">Every known club has at least one {{ active_season_year }} fixture scheduled!</div>
+            </div>
+        {% endif %}
     </div>
-    {% endif %}
-    {% if archived_matches %}
-    <div class="card">
-        <div class="card-header">
-            <h2 class="card-title">Archived Season Results ({{ archived_matches|length }})</h2>
-            <span style="font-size:0.8rem; color:var(--muted);">Automatically included in Previous Results on every fixture</span>
-        </div>
-        {% for m in archived_matches %}
-        {% set h_pts = m.home_points %}
-        {% set a_pts = m.away_points %}
-        {% set m_venue = m.venue if m.venue else 'Home' %}
-        {% set m_type = m.match_type if m.match_type else 'NCL' %}
-        {% set agg_home = m.rink1_home + m.rink2_home + m.rink3_home + m.rink4_home %}
-        {% set agg_away = m.rink1_away + m.rink2_away + m.rink3_away + m.rink4_away %}
-        {% set agg_diff = agg_home - agg_away %}
-        <div class="h2h-row">
-            <div>
-                <div style="font-weight:700; font-size:0.95rem; color:var(--text); display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
-                    <span>vs {{ m.opponent }}</span>
-                    {% if m_venue == 'Home' %}
-                        <span class="badge badge-home">Home</span>
-                    {% else %}
-                        <span class="badge badge-away">Away</span>
-                    {% endif %}
-                    {% if m_type == 'NCL' %}
-                        <span class="badge badge-ncl">NCL</span>
-                    {% else %}
-                        <span class="badge badge-friendly">{{ m_type }}</span>
-                    {% endif %}
-                </div>
-                <div style="font-size:0.85rem; color:var(--muted); margin-top:4px;">
-                    <span>📅 {{ m.match_date }}</span>
-                    &bull; Shots: <strong style="color:var(--text);">Northwick {{ agg_home }} &ndash; {{ agg_away }} {{ m.opponent }}</strong>
-                    <span style="font-weight:700; color:{% if agg_diff > 0 %}#166534{% elif agg_diff < 0 %}#991b1b{% else %}#475569{% endif %};">
-                        ({% if agg_diff > 0 %}+{% endif %}{{ agg_diff }})
-                    </span>
-                    &bull; Points: <strong style="color:var(--text);">{{ h_pts|int if h_pts % 1 == 0 else h_pts }} &ndash; {{ a_pts|int if a_pts % 1 == 0 else a_pts }}</strong>
-                </div>
-            </div>
-            <div>
-                {% if h_pts > a_pts %}
-                    <span class="outcome-badge outcome-win">WON</span>
-                {% elif a_pts > h_pts %}
-                    <span class="outcome-badge outcome-loss">LOST</span>
-                {% else %}
-                    <span class="outcome-badge outcome-draw">DRAW</span>
-                {% endif %}
-            </div>
-        </div>
-        {% endfor %}
-    </div>
-    {% endif %}
     {% endif %}
 
     <!-- ========================================== -->
     <!-- VIEW 3: RECORD NEW MATCH SCORE             -->
     <!-- ========================================== -->
     {% if active_view == 'record' %}
+    {% if is_secretary %}
+    <a href="/?view=secretary" class="detail-back-link">&larr; Back to Secretary Mode</a>
+    {% endif %}
     <div class="card" style="border-top: 4px solid var(--primary);">
         <div class="card-header">
             <h2 class="card-title">📝 Record New Match Score</h2>
@@ -9355,6 +10000,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             </button>
         </div>
         {% else %}
+        <a href="/?view=secretary" class="detail-back-link">&larr; Back to Secretary Mode</a>
         <div class="card" id="secFormCard" style="border-top: 4px solid var(--primary);">
             <div class="card-header">
                 <div>
@@ -9503,7 +10149,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     <!-- VIEW 5: DANGER AREA (SECRETARY ONLY)       -->
     <!-- ========================================== -->
     {% if active_view == 'danger' and is_secretary %}
-    <a href="/?view=fixtures" class="detail-back-link">&larr; Back to Fixtures</a>
+    <a href="/?view=secretary" class="detail-back-link">&larr; Back to Secretary Mode</a>
 
     <div class="danger-area-card">
         <div class="card-header" style="border-bottom-color:#fee2e2;">
@@ -9563,9 +10209,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             </div>
 
             <nav class="site-footer-nav" aria-label="Footer navigation">
-                <a href="/?view=fixtures">Fixtures</a>
-                <a href="/?view=results">Results</a>
-                <a href="/?view=record">Record Score</a>
+                <a href="/?view=fixtures">Fixtures &amp; Results</a>
                 <a href="/#news">Club News</a>
                 <a href="/#membership">Membership</a>
                 <a href="/#location">Find Us</a>
@@ -9573,6 +10217,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 {% if not is_secretary %}
                 <button type="button" onclick="openModal('secretaryAuthModal')">Secretary Login</button>
                 {% else %}
+                <a href="/?view=secretary">Secretary</a>
                 <a href="/?view=danger" class="footer-danger-link">⚠️ Danger Area</a>
                 {% endif %}
             </nav>
@@ -10967,6 +11612,14 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     function filterSecretariesTable(query) {
         const q = (query || '').trim().toLowerCase();
         document.querySelectorAll('#secretariesTable tbody tr.sec-row').forEach(function(row) {
+            const hay = row.dataset.search || '';
+            row.style.display = (!q || hay.indexOf(q) !== -1) ? '' : 'none';
+        });
+    }
+
+    function filterUnbookedClubsTable(query) {
+        const q = (query || '').trim().toLowerCase();
+        document.querySelectorAll('#unbookedClubsTable tbody tr.unbooked-club-row').forEach(function(row) {
             const hay = row.dataset.search || '';
             row.style.display = (!q || hay.indexOf(q) !== -1) ? '' : 'none';
         });
